@@ -45,7 +45,8 @@ tools under "Alternatives".
 - Python 3, standard library only.
 - `nvidia-smi` for GPU jobs; Turnstile reads the first GPU only. `notify-send` is used for overrun notices when present.
 
-Tested on Linux with Python 3.14.8 and systemd 259.
+On Linux the tests passed under Python 3.15.2 and 3.14.8 with systemd 262, apart from the out-of-memory test,
+which was not run.
 
 ## Use
 
@@ -61,8 +62,11 @@ python3 turnstile.py release
 
 `hold` and `release` are meant for the workstation's owner alone; Turnstile does not check who runs them.
 
-Exit status: the job's own (128 plus the signal number when a signal ended it, so 137 for SIGKILL), 2 for a refused
-request, 130 when interrupted while waiting.
+Exit status: the job's own (128 plus the signal number when a signal ended it, so 137 for SIGKILL; when the memory
+cap stops only a process the job left behind, after the job's own process has ended, the job's own status stays,
+and the terminal and the log say the cap was reached), 2 for a refused request (a command that cannot be found or
+is not executable included; one that is found but fails to start ends with 1: systemd-run's status with memory
+groups on, an uncaught error and its traceback with them off), 130 when interrupted while waiting.
 
 ## Settings (`turnstile.json`)
 
@@ -127,7 +131,7 @@ preferred to a scheduler.
 python3 -m unittest discover -s tests
 ```
 
-74 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units and temporary state. The memory-group tests
+86 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units and temporary state. The memory-group tests
 need `systemd-run --user --scope` and are skipped where it does not work. One test deliberately triggers the
 out-of-memory killer on a capped job and runs only when `TURNSTILE_LIVE_OOM_TEST=1` is set.
 
@@ -137,6 +141,15 @@ An OpenAI GPT-6 model reviewed this code independently in October 2026, and a GP
 The review and the first two re-checks found defects; the third found the remaining defects fixed and no new ones.
 The reviewer's sandbox could not run systemd user scopes, and processes started by other services were not tested.
 This README's wording was revised after the third re-check and has not been re-checked.
+
+In November 2026 an OpenAI GPT-6.1 model, GPT-6.1 Sol, read a version of Turnstile with Windows and macOS layers
+added. Two of its issues hold in this Linux Turnstile, and this version answers each with a test (the `SolReadIssues`
+class carries the model's name): N11, a command that cannot be found, which is now refused before any wait, and N13, a
+memory cap that stops only a process the job left behind, which the exit status's wording now states. A Google Gemini
+4 Hydrogen model read that change independently on 16 November 2026, and on the same day read the first changes then
+made to its wording. This version changes only wording since that second read, in answer to it, and has not been read
+again. What the two reads found that this version leaves open is in `OPEN_FINDINGS.md`, each finding in its reader's
+words with the kind and the rating it gave.
 
 ## AI assistance
 

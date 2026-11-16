@@ -909,5 +909,56 @@ class ShippedDefaults(unittest.TestCase):
         self.assertEqual((cfg["normal_slots"], cfg["short_slots"], cfg["windows"]), (6, 2, []))
 
 
+class SolReadIssues(unittest.TestCase):
+    """The issues an OpenAI GPT-6.1 model's review raised on 12 and 13 November 2026 that hold in this Linux Turnstile:
+    N11, a command that cannot be found; N13, a memory cap that stops only a process the job left behind."""
+
+    def test_N11_a_command_that_cannot_be_found_is_refused_with_2_before_any_wait(self):
+        for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]), ("worker", ["--kind", "normal"])):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(turnstile, "STATE", pathlib.Path(folder) / "untouched"), \
+                    mock.patch.object(turnstile, "run_child", return_value=0) as child, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                missing = str(pathlib.Path(folder) / "no such command")
+                self.assertEqual(turnstile.main([route, *options, "--max", "1", "--owner", "fake", "--", missing]), 2)
+                self.assertIn("refused: the command", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertFalse((pathlib.Path(folder) / "untouched").exists())
+                child.assert_not_called()
+
+    def test_N11_a_command_found_on_the_path_still_starts(self):
+        with mock.patch.object(turnstile, "cmd_cap", return_value=0) as launch:
+            self.assertEqual(turnstile.main(["cap", "--max", "1", "--owner", "fake", "--", "true"]), 0)
+        launch.assert_called_once()
+
+    def test_N13_a_cap_that_stops_only_a_left_process_keeps_the_job_status_and_says_so(self):
+        child = mock.Mock(pid=99999999)
+        child.wait.return_value = 0
+        record = {"id": "n13", "owner": "check", "ram_gib": 1, "max_minutes": 1}
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(turnstile, "STATE", pathlib.Path(folder)), \
+                    mock.patch.object(turnstile.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(turnstile, "wait_until_ended"), mock.patch.object(turnstile, "proc_start", return_value=None), \
+                    mock.patch.object(turnstile, "scope_result", return_value="oom-kill"), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = turnstile.run_child(["ended"], 1, record, unit="own-scope")
+                logged = [json.loads(line)["event"] for line in (pathlib.Path(folder) / "log.jsonl").read_text().splitlines()]
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
+        self.assertEqual(code, 0)
+        self.assertTrue(record["memory_cap_reached"])
+        self.assertIn("memory_cap_reached", logged)
+        self.assertIn("reached its memory cap", err.getvalue())
+        self.assertIn("when the cap stops only a process it left behind", " ".join(turnstile.__doc__.split()))
+
+    def test_N11_and_N13_the_readme_says_what_linux_returns(self):
+        readme = " ".join((pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("when the memory cap stops only a process the job left behind", readme)
+        self.assertIn("a command that cannot be found or is not executable included", readme)
+        self.assertIn("one that is found but fails to start ends with 1", readme)
+
+
 if __name__ == "__main__":
     unittest.main()

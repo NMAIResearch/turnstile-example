@@ -43,7 +43,10 @@ Records are replaced whole (a temporary file renamed into place), so a reader ne
 reads: it changes and removes nothing, so it can never take a grant from a job; the record of a job that has ended stays
 until a new job replaces it, and waiting jobs remove tickets whose launcher has gone.
 Exit status: the command's own (128 plus the signal number when a signal ended it, so 137 when its memory cap stopped
-it), 2 for a refused request, 130 when interrupted while waiting."""
+it; when the cap stops only a process it left behind, after it has ended, its own status stays, and the terminal
+and the log say the cap was reached), 2 for a refused request (a command that cannot be found or is not executable
+included; one that is found but fails to start ends with 1: systemd-run's status with memory groups on,
+an uncaught error and its traceback with them off), 130 when interrupted while waiting."""
 from __future__ import annotations
 
 import argparse
@@ -964,6 +967,10 @@ def main(argv=None) -> int:
             ap.error("give the command after --")
         if a.max <= 0 or (a.cmd == "run" and a.mem < 0):
             ap.error("--max must be positive and --mem not negative")
+        if shutil.which(a.command[0]) is None:
+            print(f"turnstile: refused: the command {a.command[0]!r} cannot be found or run; check its name and PATH",
+                  file=sys.stderr)
+            return 2
     return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker}[a.cmd](a)
 
 
