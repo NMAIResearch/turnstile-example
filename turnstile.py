@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Turnstile: a shared GPU queue and worker slots for every agent session on one Linux workstation (a worked example).
+"""Turnstile: a shared GPU queue and worker slots for every agent session on one workstation: Linux, Windows or macOS
+(a worked example).
 
 One GPU job at a time. While the owner holds the GPU (for example to play a game) nothing new starts. Then scheduled runs in
 their reserved window, then jobs for a registered research project (named with the task that puts the job in the
@@ -21,7 +22,9 @@ stopped.
 Memory groups: every job Turnstile starts runs in its own memory group (a transient systemd scope) with a hard RAM cap,
 outside the terminal that started it, and starts only when its cap fits in available memory beside a reserve. A job
 that outgrows its cap is stopped alone, all its processes together, instead of the out-of-memory killer closing the
-whole terminal tab with the agent and every job in it. The GPU lock and a worker slot
+whole terminal tab with the agent and every job in it. Each memory group also has a processor limit: half the
+processor's time, half the threads the system reports (not Python's own count, which a setting can replace), however
+many threads the job starts; a job is refused when the thread count cannot be read. The GPU lock and a worker slot
 stay with the job's processes, so a job that outlives its terminal still holds them. `cap` gives a heavy job that needs
 no GPU (a render with parallel workers) the same memory group without joining the GPU queue. A memory group whose state
 cannot be read counts as still running. With memory_groups off, jobs have no RAM cap; Turnstile then adopts the
@@ -29,33 +32,50 @@ processes a job leaves behind (Linux PR_SET_CHILD_SUBREAPER) and keeps the grant
 also runs in a session of its own, named in its record, so its grant stays taken after Turnstile is killed while any
 process of that session lives. A process that starts a session of its own leaves this tracking.
 
+Windows and macOS have no systemd, so there every job runs under Turnstile's internal step (`turnstile.py _job`),
+which keeps the job's caps and stays until every process of the job has ended; it refuses to run unless Turnstile
+started it so. Windows: a job object per job, with hard caps on its committed memory (RAM and page file together, so
+no separate swap cap) and on its processor time (half of all processors' cycles); the polite stop (CTRL_BREAK) reaches
+only console programs on Turnstile's console, and the kill ends the whole job object. At the memory cap an allocation
+fails; the whole job is ended with 137 when Windows reports the cap, a report Windows does not guarantee, and without
+the report the job keeps its own status. macOS: a session per job; the memory cap (the processes' physical footprint
+summed) and the processor limit (the processes stopped while they are ahead of half the threads, then continued; a
+process's time includes that of the children it has waited for) are enforced from samples ten times a second, so a job
+can overshoot between samples; a job one of whose processes cannot be read for UNREAD_SECONDS is stopped. If Turnstile
+and the internal step are both killed, a process the step had stopped stays stopped until the next Turnstile run, cap or
+worker command that is not refused continues it. GPU memory cannot be read on macOS: one GPU job at a time still
+holds, and a GPU job's --mem counts towards its RAM. `selftest` checks the caps of the machine it runs on.
+
   turnstile.py status
   turnstile.py hold [--note TEXT]        the owner only
   turnstile.py release                   the owner only
   turnstile.py run --class scheduled|research|other [--project ID --task PACKET] --mem MIB [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
   turnstile.py cap [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
   turnstile.py worker --kind normal|short [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
+  turnstile.py selftest [--report PATH]
 
-State: ~/.local/state/turnstile/ (TURNSTILE_STATE overrides). Settings: turnstile.json beside this script
+State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\turnstile on Windows; TURNSTILE_STATE overrides). Settings: turnstile.json beside this script
 (TURNSTILE_CONFIG overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY
-overrides). The GPU lock is an advisory flock: it binds only processes that use Turnstile.
+overrides). The GPU lock is advisory (an flock; on Windows a file opened with no sharing): it binds only processes
+that use Turnstile.
 Records are replaced whole (a temporary file renamed into place), so a reader never sees part of one. `status` only
 reads: it changes and removes nothing, so it can never take a grant from a job; the record of a job that has ended stays
 until a new job replaces it, and waiting jobs remove tickets whose launcher has gone.
 Exit status: the command's own (128 plus the signal number when a signal ended it, so 137 when its memory cap stopped
-it; when the cap stops only a process it left behind, after it has ended, its own status stays, and the terminal
-and the log say the cap was reached), 2 for a refused request (a command that cannot be found or is not executable
-included; one that is found but fails to start ends with 1: systemd-run's status with memory groups on,
-an uncaught error and its traceback with them off), 130 when interrupted while waiting."""
+it; on Linux, when the cap stops only a process it left behind, after it has ended, its own status stays, and the
+terminal and the log say the cap was reached; on Windows, 137 only when Windows reports the cap), 2 for a refused
+request (a command that cannot be found or is not executable included, and one that fails to start, on every layer and
+with memory groups on or off), 130 when interrupted while waiting."""
 from __future__ import annotations
 
 import argparse
 import contextlib
 import ctypes
 import datetime as dt
-import fcntl
 import json
+import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -64,17 +84,29 @@ import threading
 import time
 from pathlib import Path
 
+SYSTEM = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux" if sys.platform.startswith("linux") else sys.platform)
+if SYSTEM != "windows":
+    import fcntl
+
 HERE = Path(__file__).resolve().parent
-STATE = Path(os.environ.get("TURNSTILE_STATE", Path.home() / ".local/state/turnstile"))
+DEFAULT_STATE = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "turnstile" if SYSTEM == "windows"
+                 else Path.home() / ".local/state/turnstile")
+STATE = Path(os.environ.get("TURNSTILE_STATE", DEFAULT_STATE))
 CONFIG = Path(os.environ.get("TURNSTILE_CONFIG", HERE / "turnstile.json"))
 REGISTRY = Path(os.environ.get("TURNSTILE_REGISTRY", HERE / "registry.json"))
 SMI = os.environ.get("TURNSTILE_SMI", "nvidia-smi")
-UNITCTL = os.environ.get("TURNSTILE_UNITCTL", "systemctl")
+UNITCTL = os.environ.get("TURNSTILE_UNITCTL", {"windows": "powershell", "macos": "launchctl"}.get(SYSTEM, "systemctl"))
 MEMINFO = Path(os.environ.get("TURNSTILE_MEMINFO", "/proc/meminfo"))
 CGROUPS = Path("/sys/fs/cgroup")
 RANK = {"scheduled": 0, "research": 1, "other": 2}
 GIB = 1 << 30
 PR_SET_CHILD_SUBREAPER = 36
+# How a job runs: "linux" in a systemd scope; "session" (macOS) and "windows" under the internal step. On Linux,
+# TURNSTILE_LAYER=session runs the macOS layer with /proc readers, for tests.
+LAYERS = {"linux": ("linux", "session"), "macos": ("session",), "windows": ("windows",)}
+LAYER = os.environ.get("TURNSTILE_LAYER") or LAYERS.get(SYSTEM, ("none",))[0]
+if LAYER not in LAYERS.get(SYSTEM, ()):
+    LAYER = "none"
 
 
 def now() -> dt.datetime:
@@ -105,6 +137,8 @@ def say(text: str) -> None:
 
 
 def alive(pid: int) -> bool:
+    if SYSTEM == "windows":
+        return win32().alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -115,7 +149,13 @@ def alive(pid: int) -> bool:
 
 
 def proc_start(pid: int) -> str | None:
-    """The process's start time (clock ticks after boot, field 22 of /proc/PID/stat); None when it cannot be read."""
+    """The process's start time (clock ticks after boot, field 22 of /proc/PID/stat; on Windows its creation time, on
+    macOS libproc's start time); None when it cannot be read."""
+    if SYSTEM in ("windows", "macos"):
+        try:
+            return (win32() if SYSTEM == "windows" else reader()).start(pid)
+        except OSError:
+            return None
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="latin-1")
     except OSError:
@@ -127,16 +167,22 @@ def proc_start(pid: int) -> str | None:
 def running(pid: int | None, start: str | None = None) -> bool:
     """A process with this pid lives and, when its start time was recorded, is the same process: a pid the system has
     since given to another process does not count."""
-    if not pid or not alive(pid):
+    if not is_pid(pid) or not alive(pid):  # a record's damaged pid is no process
         return False
     return start is None or proc_start(pid) in (None, start)
 
 
 def session_alive(session: int | None) -> bool:
-    """Whether a process that is not a zombie still belongs to this session (field 6 of /proc/PID/stat). The system
-    gives a session's id to another process only after every process of the session has ended."""
+    """Whether a process that is not a zombie still belongs to this session (field 6 of /proc/PID/stat); on macOS,
+    whether the readers find one in it (MacReader.members, whose answer for a zombie is getsid's). The system gives a
+    session's id to another process only after every process of the session has ended."""
     if not session:
         return False
+    if SYSTEM == "macos":
+        try:
+            return bool(reader().members(session, {session}))
+        except OSError:
+            return True  # unreadable: the grant stays taken
     for stat in Path("/proc").glob("[0-9]*/stat"):
         try:
             text = stat.read_text(encoding="latin-1")
@@ -148,15 +194,40 @@ def session_alive(session: int | None) -> bool:
     return False
 
 
+def job_session(record: dict, sure: bool = False) -> int | None:
+    """The session the record names, while that id is still the job's. The system gives a session's id to no new
+    process while a process of the session lives, so the id comes round again only as the pid of a new process: a live
+    process with that pid and another start than the job's own process (child_started) means the job's session has
+    ended and the id is another's. With no process of that pid (the job's own process has gone; its session may live
+    on) or with that same process, the id is the job's. Should a new process with that pid have started a session and
+    ended already, leaving processes in it, that session is not told from the job's: it keeps the grant taken while it
+    lives, and its processes are continued, which changes nothing for a process that is not stopped. A live process with
+    that pid whose start, or the job's, cannot be read cannot be told either way: the id stays the job's, so the grant
+    stays taken, but with sure, asked before a signal once Turnstile has waited for the step (whose pid may then have
+    been given again), it is not the job's, and no signal goes to it."""
+    session = record.get("session")
+    if not is_pid(session):
+        return None
+    if record.get("child_pid") == session and alive(session):
+        if not running(session, record.get("child_started")):
+            return None
+        if sure and None in (record.get("child_started"), proc_start(session)):
+            return None
+    return session
+
+
 def job_alive(record: dict) -> bool:
-    """A job lives while Turnstile or the job's own process does, while its session still has processes, or while its
-    memory group has processes or cannot be read: a job can outlive a killed terminal, and its other processes can
-    outlive its main process."""
+    """A job lives while Turnstile or the job's own process does, while its session (job_session) still has processes,
+    or while its memory group or Windows job object has processes or cannot be asked about: a job can outlive a killed
+    terminal, and its other processes can outlive its main process. Only None means no memory group or no job object;
+    any other name a record gives is asked about, or keeps the grant when it cannot be (a damaged record's)."""
     if running(record.get("pid"), record.get("pid_started")) or running(record.get("child_pid"), record.get("child_started")):
         return True
-    if session_alive(record.get("session")):
+    if session_alive(job_session(record)):
         return True
-    return bool(record.get("scope")) and scope_state(record["scope"]) != "ended"
+    if record.get("job") is not None and job_count(record["job"]) != 0:  # Windows: the job object still counts processes
+        return True
+    return record.get("scope") is not None and scope_state(record["scope"]) != "ended"
 
 
 def research_ok(project: str | None, registry: dict) -> tuple[bool, str]:
@@ -204,6 +275,8 @@ def reserved_running(windows: list[dict]) -> str | None:
     units = [u for w in windows for u in w.get("units", [])]
     if not units:
         return None
+    if SYSTEM in ("windows", "macos"):
+        return reserved_running_elsewhere(units)
     try:
         r = subprocess.run([UNITCTL, "--user", "is-active", *units], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -237,7 +310,13 @@ def gpu_memory() -> dict:
 
 
 def available_gib() -> float | None:
-    """MemAvailable from /proc/meminfo in GiB; None when it cannot be read."""
+    """MemAvailable from /proc/meminfo in GiB (Windows: the physical memory available; macOS: the free percentage of
+    physical memory); None when it cannot be read."""
+    if SYSTEM in ("windows", "macos"):
+        try:
+            return (win32() if SYSTEM == "windows" else reader()).available_gib()
+        except OSError:
+            return None
     try:
         for line in MEMINFO.read_text(encoding="utf-8").splitlines():
             if line.startswith("MemAvailable:"):
@@ -266,21 +345,61 @@ def ram_cap(a, cfg: dict, default_key: str) -> tuple[float | None, str]:
     return ram, ""
 
 
+def machine_threads() -> int | None:
+    """The threads the machine reports, read from the system on Linux and macOS (sysconf's online processors, what
+    os.cpu_count reads there when nothing overrides it). Not os.cpu_count itself: from Python 3.13 PYTHON_CPU_COUNT or
+    -X cpu_count replaces its answer, so an inherited setting could raise every job's processor limit. On Windows, whose
+    processor cap does not depend on the count (CPU_RATE) but whose self-test sizes its busy threads by it, Windows' own
+    count of the active processors in every processor group. None when the count cannot be read."""
+    if SYSTEM == "windows":
+        try:
+            return win32().threads()
+        except OSError:
+            return None
+    if not hasattr(os, "sysconf"):
+        return None
+    try:
+        threads = os.sysconf("SC_NPROCESSORS_ONLN")
+    except (OSError, ValueError):
+        return None
+    return threads if threads > 0 else None
+
+
+def cpu_quota() -> str | None:
+    """Every memory group's processor limit, half the processor's time, as systemd's CPUQuota, where 100% is one
+    thread's worth: half the threads the machine reports (machine_threads), so 1400% for 28. None when the count cannot
+    be read."""
+    threads = machine_threads()
+    return f"{threads * 50}%" if threads else None
+
+
 def grouped(cfg: dict, unit: str, ram: float, command: list[str]) -> tuple[list[str], str | None]:
     """The command wrapped so systemd-run starts it in its own transient scope under the user manager, with hard RAM
-    and swap caps; OOMPolicy=kill stops all of the job's processes together when one of them is killed for memory.
-    Returns the command and the scope's unit name (None when memory groups are switched off in the settings)."""
-    if not cfg.get("memory_groups", True):
+    and swap caps and the processor limit (cpu_quota); OOMPolicy=kill stops all of the job's processes together when one
+    of them is killed for memory; a RAM cap below 1 MiB is written as 1 MiB, never 0. Returns the command and the
+    scope's unit name: None when memory groups are switched off
+    in the settings, so the command runs as it is, with no limit, and on Windows and macOS, where the internal step
+    keeps the caps (run_supervised). Raises RuntimeError when the thread count cannot be read, so no job starts in a
+    memory group without its processor limit."""
+    if not cfg.get("memory_groups", True) or LAYER != "linux":
         return command, None
-    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", f"MemoryMax={int(ram * 1024)}M",
-            "-p", f"MemorySwapMax={int(cfg.get('swap_cap_gib', 4) * 1024)}M", "-p", "OOMPolicy=kill", "--", *command], unit
+    quota = cpu_quota()
+    if quota is None:
+        raise RuntimeError("the processor's thread count cannot be read, so the job's processor limit cannot be set")
+    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", f"MemoryMax={max(1, int(ram * 1024))}M",
+            "-p", f"MemorySwapMax={int(cfg.get('swap_cap_gib', 4) * 1024)}M", "-p", "OOMPolicy=kill", "-p", f"CPUQuota={quota}",
+            "--", *command], unit
 
 
 def groups_problem(cfg: dict) -> str | None:
     """None when memory groups work here, or when they are switched off in the settings and Turnstile can adopt the
     job's processes instead; otherwise why neither works."""
+    if LAYER != "linux":
+        return layer_problem(cfg)
     if not cfg.get("memory_groups", True):
         return None if adopt_orphans() else "memory groups are off and the kernel refused to let Turnstile adopt the job's processes"
+    if cpu_quota() is None:
+        return "the processor's thread count cannot be read, so the job's processor limit cannot be set"
     try:
         r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "--", "true"],
                            capture_output=True, text=True, timeout=30)
@@ -300,28 +419,55 @@ def refuse_without_group(cfg: dict) -> bool:
 def cgroup_of(pid: int) -> Path | None:
     try:
         line = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").strip().splitlines()[0]
-    except (OSError, IndexError):
+    except (OSError, ValueError, IndexError):  # ValueError: a file that is not UTF-8
         return None
     return CGROUPS / line.split("::", 1)[-1].lstrip("/")
 
 
 def ram_now_gib(pid: int | None) -> float | None:
-    cg = cgroup_of(pid) if pid else None
+    cg = cgroup_of(pid) if is_pid(pid) and LAYER == "linux" else None
     try:
         return int((cg / "memory.current").read_text()) / GIB if cg else None
     except (OSError, ValueError):
         return None
 
 
+def is_pid(x) -> bool:
+    """A pid as a record names one: a whole number above 0 (not a bool, which JSON's true and false become), no larger
+    than the system's type for a pid holds (pid_t, 2**31 - 1; on Windows a DWORD, 2**32 - 1), so that no call to the
+    system overflows on it."""
+    top = 0xFFFFFFFF if SYSTEM == "windows" else 0x7FFFFFFF
+    return isinstance(x, int) and not isinstance(x, bool) and 0 < x <= top
+
+
+def is_number(x, whole: bool = False) -> bool:
+    """A count or a cap as a record or a ticket gives one: a number (with whole, a whole number), not a bool, finite and
+    at or above 0. A whole number too large for a float is not one either (status formats a cap as a float)."""
+    if not isinstance(x, int if whole else (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(float(x)) and x >= 0
+    except OverflowError:
+        return False
+
+
 def tickets(clean: bool = True) -> list[dict]:
     """The waiting tickets in queue order. A ticket whose launcher has gone is left out, and with clean (waiting jobs)
-    also removed; status lists with clean off, since it only reads."""
+    also removed; status lists with clean off, since it only reads. A file that is not a ticket Turnstile writes (a JSON
+    object with a pid (is_pid), a known class, its time and its id, and the fields status prints as run writes them: an
+    owner, the GPU memory in whole MiB, the declared maximum, and a project as text if any) is left out and left
+    alone."""
     out = []
     for p in sorted((STATE / "queue").glob("*.json")):
         try:
             t = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not (isinstance(t, dict) and is_pid(t.get("pid")) and t.get("class") in RANK
+                and isinstance(t.get("enqueued_at"), str) and isinstance(t.get("id"), str)
+                and isinstance(t.get("owner"), str) and is_number(t.get("mem_mib"), whole=True)
+                and is_number(t.get("max_minutes")) and isinstance(t.get("project"), (str, type(None)))):
+            continue  # not a ticket Turnstile writes: neither queued nor removed
         if not running(t["pid"], t.get("pid_started")):
             if clean:
                 p.unlink(missing_ok=True)
@@ -339,8 +485,8 @@ def read_json(p: Path) -> dict | None:
 
 
 def record_state(p: Path) -> tuple[str, dict | None]:
-    """('none', None) when there is no record, ('ok', record) for a readable one (a JSON object naming a pid), and
-    ('unreadable', None) for anything else: a partial, damaged or foreign file is a record that cannot be read."""
+    """('none', None) when there is no record, ('ok', record) for a readable one (a JSON object naming a pid, is_pid),
+    and ('unreadable', None) for anything else: a partial, damaged or foreign file is a record that cannot be read."""
     try:
         text = p.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -351,7 +497,7 @@ def record_state(p: Path) -> tuple[str, dict | None]:
         record = json.loads(text)
     except ValueError:
         return "unreadable", None
-    if not isinstance(record, dict) or not isinstance(record.get("pid"), int):
+    if not isinstance(record, dict) or not is_pid(record.get("pid")):
         return "unreadable", None
     return "ok", record
 
@@ -365,7 +511,14 @@ def write_json(p: Path, record: dict) -> None:
             f.write(json.dumps(record, ensure_ascii=False))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, p)
+        for attempt in range(20 if SYSTEM == "windows" else 1):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:  # on Windows a rename can fail for a moment while another process has the file open
+                if attempt >= 19 or SYSTEM != "windows":
+                    raise
+                time.sleep(0.05)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -379,7 +532,10 @@ def write_json(p: Path, record: dict) -> None:
 
 
 def notify(text: str) -> None:
-    if shutil.which("notify-send"):
+    if SYSTEM == "macos":
+        script = f"display notification {json.dumps(text, ensure_ascii=False)} with title \"Turnstile\""
+        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+    elif shutil.which("notify-send"):
         subprocess.run(["notify-send", "Turnstile", text], capture_output=True, timeout=10)
 
 
@@ -452,10 +608,14 @@ def scope_result(unit: str) -> str | None:
 
 def scope_state(unit: str) -> str:
     """'running' while the job's memory group still has processes, 'ended' once systemd reports it inactive or failed,
-    and 'unknown' when its state cannot be read: a timeout, a bus failure or a state not in RUNNING or ENDED."""
+    and 'unknown' when its state cannot be read: a timeout, a bus failure, a name that cannot be passed on (a damaged
+    record's: one that is empty, not text, or has a NUL in it) or a state not in RUNNING or ENDED. systemd calls a unit
+    that does not exist inactive, so an empty name (".scope") or one made text ("0.scope") would read as ended."""
+    if not isinstance(unit, str) or not unit:
+        return "unknown"
     try:
         r = subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return "unknown"
     state = r.stdout.strip()
     return "running" if state in RUNNING else "ended" if state in ENDED else "unknown"
@@ -507,6 +667,63 @@ def wait_until_ended(child: subprocess.Popen, unit: str | None, record: dict) ->
         wait_for_adopted(record)
 
 
+# Linux with memory groups on: the job starts through this step inside its scope (systemd-run --scope runs its command
+# in place). It sets back what Python changes at its start and the job would otherwise inherit (the signals subprocess
+# restores, and LC_CTYPE as Turnstile has it), writes "S" on the descriptor it is given, and execs the job; that
+# descriptor closes on the exec, and a failed exec writes why on it first. So Turnstile knows whether the job started,
+# and whether systemd-run started the step at all. The signals are the list CPython's own subprocess.py restores
+# (restore_signals), SIGXFZ beside SIGXFSZ as CPython has them; each is set only where the signal module has it.
+EXEC_STEP = """import _signal, os, sys
+fd, ctype = int(sys.argv[1]), sys.argv[2]
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(_signal, name):
+        _signal.signal(getattr(_signal, name), _signal.SIG_DFL)
+if ctype == "-":
+    os.environ.pop("LC_CTYPE", None)
+else:
+    os.environ["LC_CTYPE"] = ctype[1:]
+os.set_inheritable(fd, False)
+os.write(fd, b"S")
+try:
+    os.execvp(sys.argv[3], sys.argv[3:])
+except OSError as error:
+    os.write(fd, f"{error}: {sys.argv[3]!r}".encode("utf-8", "replace")[:500])
+    os._exit(127)
+"""
+
+
+def with_exec_step(cmd: list[str], fd: int) -> list[str]:
+    """grouped()'s command with EXEC_STEP between systemd-run and the job, reporting on fd."""
+    i = cmd.index("--")
+    ctype = "=" + os.environ["LC_CTYPE"] if "LC_CTYPE" in os.environ else "-"
+    return [*cmd[:i + 1], sys.executable, "-I", "-S", "-c", EXEC_STEP, str(fd), ctype, *cmd[i + 1:]]
+
+
+def exec_report(fd: int) -> str | None:
+    """Why the job did not start in its memory group, from EXEC_STEP's report, read until the exec has closed it; None
+    when the job started, or when the report cannot be read (the job may then run, so its wait goes on)."""
+    data = b""
+    try:
+        while chunk := os.read(fd, 4096):
+            data += chunk
+    except OSError:
+        return None
+    if not data.startswith(b"S"):
+        return "its memory group could not be started"
+    return data[1:].decode("utf-8", "replace") or None
+
+
+def refused_at_start(record: dict, error: BaseException | str) -> int:
+    """A job whose command could not be started at all (not found, not executable, a command line Windows will not
+    take; on Linux with memory groups on, also one whose memory group systemd-run could not start): no process of it
+    runs, so its grant can go. Its status is 2, as for a request refused before its wait (main refuses a command it
+    cannot find before any wait; this is for one that fails only when started)."""
+    record["exit"] = 2
+    say(f"refused: the job's command cannot be started ({error}); nothing of it runs")
+    note("not_started", id=record.get("id"), owner=record.get("owner"), error=str(error)[:200])
+    return 2
+
+
 def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None = None, keep: tuple[int, ...] = (),
               on_start=None, on_overrun=None) -> int:
     """Run the job and return its exit status once all its processes have ended. keep passes lock descriptors to the
@@ -514,7 +731,11 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
     peak use is recorded (without one, Turnstile waits for the processes it adopted from the job); on_overrun runs after
     the overrun report at the declared maximum, given a function that signals the whole job and an event that is set
     once the job has ended. A failure after the job has started (writing its record, starting a watcher) never ends the
-    wait early, so the grant is never released while the job's processes live."""
+    wait early, so the grant is never released while the job's processes live. With memory groups on, the job starts
+    through EXEC_STEP inside its scope, so a command that cannot be started there is refused with 2, as without them.
+    On Windows and macOS: run_supervised."""
+    if LAYER != "linux":
+        return run_supervised(cmd, max_minutes, record, keep=keep, on_start=on_start, on_overrun=on_overrun)
     child, pending = None, []
 
     def forward(signum, _frame):
@@ -525,8 +746,20 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
 
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
-    child = subprocess.Popen(cmd, pass_fds=keep, start_new_session=unit is None)
-    finished, peak, timer, watcher = threading.Event(), {"bytes": None}, None, None
+    report = write = None
+    try:
+        if unit:  # memory groups on: through EXEC_STEP, so a command that cannot be started is refused here too
+            report, write = os.pipe()
+            cmd = with_exec_step(cmd, write)
+        child = subprocess.Popen(cmd, pass_fds=(*keep, write) if unit else keep, start_new_session=unit is None)
+    except (OSError, ValueError) as error:  # nothing started, so nothing to wait for
+        if report is not None:
+            os.close(report)
+        return refused_at_start(record, error)
+    finally:
+        if write is not None:
+            os.close(write)
+    finished, peak, timer, watcher, why = threading.Event(), {"bytes": None}, None, None, None
     try:
         for signum in pending:
             signal_job(child, unit, signum)
@@ -567,6 +800,8 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
         timer = threading.Timer(max_minutes * 60, overrun)
         timer.daemon = True
         timer.start()
+        if report is not None:
+            why = exec_report(report)
         code = child.wait()
     finally:
         wait_until_ended(child, unit, record)
@@ -575,6 +810,10 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
             timer.cancel()
         if watcher:
             watcher.join(timeout=5)
+        if report is not None:
+            os.close(report)
+    if why is not None:  # after the wait, so nothing of the job runs
+        return refused_at_start(record, why)
     code = 128 - code if code < 0 else code
     record["exit"] = code
     record["peak_gib"] = round(peak["bytes"] / GIB, 2) if peak["bytes"] else None
@@ -589,6 +828,7 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
 def wait_for_ram(cfg: dict, ram: float) -> None:
     last = None
     while True:
+        recover_stopped_jobs()
         reason = ram_short(cfg, ram)
         if reason is None:
             return
@@ -621,7 +861,7 @@ def cmd_run(a) -> int:
     write_json(ticket, t)
     log("enqueued", ticket=t["id"], owner=a.owner, cls=a.cls, project=a.project, task=a.task, mem_mib=a.mem, ram_gib=ram,
         max_minutes=a.max)
-    lock = open(STATE / "gpu.lock", "a")
+    lock = Lock(STATE / "gpu.lock")
     last = None
 
     def leave(signum, _frame):
@@ -646,6 +886,9 @@ def cmd_run(a) -> int:
             return f"the GPU holder record cannot be read ({STATE / 'holder.json'}); no GPU job starts until it is removed"
         if held == "ok" and job_alive(holder_record):
             return f"the GPU is still in use by {holder_record.get('owner', 'another')}'s job"
+        if SYSTEM == "macos":
+            # No reading of GPU memory on macOS; the GPU shares the machine's memory, so its --mem counts as RAM.
+            return ram_short(cfg, ram + a.mem / 1024)
         mem = gpu_memory()
         if mem["free"] is None:
             return "GPU memory cannot be read"
@@ -656,16 +899,15 @@ def cmd_run(a) -> int:
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGINT, leave)
     while True:
+        recover_stopped_jobs()
         reason = blocked()
         if reason is None:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not lock.take():
                 reason = "the GPU is running another job"
             else:
                 # Hold and final admission share this lock until the holder is published.
-                with open(STATE / "admission.lock", "a") as admission:
-                    fcntl.flock(admission, fcntl.LOCK_EX)
+                with Lock(STATE / "admission.lock") as admission:
+                    admission.take(wait=True)
                     reason = blocked()
                     if reason is None:
                         ticket.unlink(missing_ok=True)
@@ -677,14 +919,14 @@ def cmd_run(a) -> int:
                         holder = STATE / "holder.json"
                         write_json(holder, record)
                         break
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.release()
         if reason != last:
             print(f"turnstile: waiting: {reason}", file=sys.stderr, flush=True)
             last = reason
         time.sleep(cfg.get("poll_seconds", 5))
     log("started", ticket=t["id"], owner=a.owner, cls=a.cls, project=a.project, ram_gib=ram)
     try:
-        return run_child(cmd, a.max, record, unit=scope, keep=(lock.fileno(),), on_start=lambda: write_json(holder, record))
+        return run_child(cmd, a.max, record, unit=scope, keep=(lock.keep(),), on_start=lambda: write_json(holder, record))
     finally:
         # The job and all its processes have ended (run_child returns or raises only then). Closing the descriptor lets
         # the lock go; an explicit unlock would also take it from a process that inherited the descriptor.
@@ -736,10 +978,8 @@ def take_slot(name: str, unreadable: list | None = None):
     while its record names a job that still lives (a short run's launcher can die after moving the run to a normal slot,
     and the run's processes did not inherit that later lock), and while its record cannot be read, which adds the slot's
     name to unreadable."""
-    f = open(STATE / "slots" / f"{name}.lock", "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    f = Lock(STATE / "slots" / f"{name}.lock")
+    if not f.take():
         f.close()
         return None
     state, held = record_state(STATE / "slots" / f"{name}.json")
@@ -773,6 +1013,7 @@ def cmd_worker(a) -> int:
     signal.signal(signal.SIGINT, leave)
     last = None
     while True:
+        recover_stopped_jobs()
         reason = ram_short(cfg, ram)
         unreadable = []
         if reason is None:
@@ -824,12 +1065,12 @@ def cmd_worker(a) -> int:
                     say("the short run is past its deadline and has no normal slot; it was asked to stop")
                     grace = cfg.get("stop_grace_seconds", 30)
                     if not finished.wait(grace):
-                        signal_job_fn(signal.SIGKILL)
+                        signal_job_fn(KILL)
                         note("short_run_killed", owner=a.owner, short_slot=record["id"], grace_seconds=grace)
                         say(f"the short run was still going {grace:g} s after it was asked to stop; it was ended")
 
                 try:
-                    return run_child(cmd, a.max, record, unit=scope, keep=(f.fileno(),), on_start=lambda: write_json(info, record),
+                    return run_child(cmd, a.max, record, unit=scope, keep=(f.keep(),), on_start=lambda: write_json(info, record),
                                      on_overrun=deadline if a.kind == "short" else None)
                 finally:
                     # All the job's processes have ended; closing the descriptors lets the slots go.
@@ -852,9 +1093,14 @@ def cmd_worker(a) -> int:
         time.sleep(cfg.get("poll_seconds", 5))
 
 
+def told(record: dict, key: str) -> str:
+    """A record's field as status prints it; "unknown" when the record lacks it (record_state asks only for a pid)."""
+    return "unknown" if record.get(key) is None else str(record[key])
+
+
 def ram_note(record: dict) -> str:
     used = ram_now_gib(record.get("child_pid"))
-    cap = record.get("ram_gib")
+    cap = record.get("ram_gib") if is_number(record.get("ram_gib")) else None
     gone = record.get("pid") and not alive(record["pid"])
     return (f"; RAM {used:.1f} of {cap:g} GiB" if used is not None and cap else f"; RAM cap {cap:g} GiB" if cap else "") + \
         ("; Turnstile itself has gone, the job still runs" if gone else "")
@@ -865,20 +1111,25 @@ def cmd_status(_a) -> int:
     have been replaced by a new job's record, which is then all that keeps the GPU taken once that job's launcher and
     main process are gone; so a stale record is only left out of the report, and the next GPU job replaces it."""
     cfg = config()
-    hold = read_json(STATE / "hold.json")
+    hold_on = (STATE / "hold.json").exists()  # as run: no GPU job starts while the hold's record is there
+    hold = read_json(STATE / "hold.json") if hold_on else None
     held, holder = record_state(STATE / "holder.json")
     if holder and not job_alive(holder):
         holder = None
-    print("Owner's hold: " + ((f"on since {hold['since']}" + (f" ({hold['note']})" if hold.get("note") else "")
-                            + ("; not ready: the GPU holder record cannot be read" if held == "unreadable"
-                               else "; ready, no Turnstile job is running" if not holder
-                               else f"; not ready yet, {holder['owner']} is still running"))
-                           if hold else "off"))
+    if isinstance(hold, dict):
+        since = f"on since {hold.get('since') or 'an unknown time'}" + (f" ({hold['note']})" if hold.get("note") else "")
+    else:
+        since = f"on (its record cannot be read: {STATE / 'hold.json'}; it holds until it is removed)"
+    print("Owner's hold: " + ((since + ("; not ready: the GPU holder record cannot be read" if held == "unreadable"
+                                        else "; ready, no Turnstile job is running" if not holder
+                                        else f"; not ready yet, {told(holder, 'owner')} is still running"))
+                              if hold_on else "off"))
     if held == "unreadable":
         print(f"GPU: the holder record cannot be read ({STATE / 'holder.json'}); no GPU job starts until it is removed")
     elif holder:
-        print(f"GPU: running {holder['owner']} ({holder['class']}{', ' + holder['project'] if holder.get('project') else ''}), "
-              f"started {holder['started_at']}, expected to finish by {holder['expected_finish']}{ram_note(holder)}")
+        print(f"GPU: running {told(holder, 'owner')} ({told(holder, 'class')}"
+              f"{', ' + told(holder, 'project') if holder.get('project') else ''}), started {told(holder, 'started_at')}, "
+              f"expected to finish by {told(holder, 'expected_finish')}{ram_note(holder)}")
     else:
         print("GPU: no Turnstile job running")
     queue = tickets(clean=False) if (STATE / "queue").exists() else []
@@ -892,32 +1143,41 @@ def cmd_status(_a) -> int:
     if mem["free"] is None:
         print("GPU memory: cannot be read")
     else:
-        mine = {holder.get("child_pid"), holder.get("pid")} if holder else set()
+        mine = {p for p in (holder.get("child_pid"), holder.get("pid")) if is_pid(p)} if holder else set()
         outside = [p for p in mem["procs"] if p["pid"] not in mine]
         print(f"GPU memory: {mem['used']} of {mem['total']} MiB used, {mem['free']} free; outside Turnstile: "
               + (", ".join(f"{p['name']} {p['mib']} MiB" for p in outside) or "none"))
     avail = available_gib()
     print("RAM: " + (f"{avail:.1f} GiB available, {cfg.get('ram_reserve_gib', 12):g} GiB kept in reserve" if avail is not None else "cannot be read"))
-    capped = []
+    capped, broken = [], []
     for p in (sorted((STATE / "capped").glob("*.json")) if (STATE / "capped").exists() else []):
-        r = read_json(p)
-        if r and job_alive(r):
+        state, r = record_state(p)
+        if state == "ok" and job_alive(r):
             capped.append(r)
-    print(f"Capped jobs without GPU: {len(capped)}" + "".join(f"\n  {r['owner']} since {r['started_at']}{ram_note(r)}" for r in capped))
+        elif state == "unreadable":
+            broken.append(p)
+    print(f"Capped jobs without GPU: {len(capped)}" + "".join(f"\n  {told(r, 'owner')} since {told(r, 'started_at')}{ram_note(r)}"
+                                                           for r in capped)
+          + "".join(f"\n  {p.stem}: record cannot be read ({p})" for p in broken))
     for kind, n in (("normal", cfg.get("normal_slots", 6)), ("short", cfg.get("short_slots", 2))):
         paths = sorted((STATE / "slots").glob(f"{kind}-*.json")) if (STATE / "slots").exists() else []
         states = [(p, *record_state(p)) for p in paths]
-        lines = [f"\n  {h['id']}: {h['owner']} since {h['started_at']}" for _p, s, h in states if s == "ok" and job_alive(h)]
+        lines = [f"\n  {told(h, 'id')}: {told(h, 'owner')} since {told(h, 'started_at')}" for _p, s, h in states
+                 if s == "ok" and job_alive(h)]
         lines += [f"\n  {p.stem}: record cannot be read ({p}); the slot stays taken until it is removed"
                   for p, s, _h in states if s == "unreadable"]
         print(f"Worker slots ({kind}): {len(lines)} of {n} in use" + "".join(lines))
+    steps = sorted((STATE / "jobs").glob("*.step.json")) if (STATE / "jobs").exists() else []
+    if unread_steps := [p for p in steps if record_state(p)[0] == "unreadable"]:
+        print(f"Step records that cannot be read: {len(unread_steps)}" + "".join(
+            f"\n  {p.name}: {p}; the recovery cannot use it, so remove it once its job has ended" for p in unread_steps))
     return 0
 
 
 def cmd_hold(a) -> int:
     STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / "admission.lock", "a") as admission:
-        fcntl.flock(admission, fcntl.LOCK_EX)
+    with Lock(STATE / "admission.lock") as admission:
+        admission.take(wait=True)
         write_json(STATE / "hold.json", {"since": now().isoformat(timespec="seconds"), "note": a.note})
         log("hold", note=a.note)
         held, holder = record_state(STATE / "holder.json")
@@ -939,9 +1199,1284 @@ def cmd_release(_a) -> int:
     return 0
 
 
+# Windows and macOS ---------------------------------------------------------------------------------------------------
+#
+# Linux runs every job in a systemd scope (grouped, run_child). macOS (the "session" layer) and Windows have no systemd,
+# so every job runs under Turnstile's internal step, `turnstile.py _job`, which holds the job's caps and stays until
+# every process of the job has ended. TURNSTILE_LAYER=session runs the macOS layer on Linux, with /proc readers in place
+# of libproc: for tests. Structures use fixed-width types, never ctypes.wintypes, whose sizes follow the machine the code
+# runs on.
+
+STOP = signal.SIGTERM
+KILL = getattr(signal, "SIGKILL", 9)
+TICK = 0.1  # macOS: the internal step samples the job every TICK seconds
+BURST_SECONDS = 0.5  # macOS: how far ahead of its processor limit a job may run before it is stopped
+UNREAD_SECONDS = 0.3  # macOS: how long the use of a live process of the job may stay unreadable before the job is stopped
+CPU_RATE = 5000  # Windows: the processor limit, half of all processors' cycles, in cycles per 10,000
+CREATE_NEW_PROCESS_GROUP, CTRL_BREAK_EVENT, ALL_PROCESSOR_GROUPS = 0x00000200, 1, 0xFFFF
+GENERIC_READ, GENERIC_WRITE, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL = 0x80000000, 0x40000000, 4, 0x80
+SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION = 0x00100000, 0x1000
+JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE = 0x0004, 0x0008
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x1, 0x4
+JOB_BASIC_ACCOUNTING, JOB_ASSOCIATE_COMPLETION_PORT, JOB_EXTENDED_LIMIT, JOB_CPU_RATE_CONTROL = 1, 7, 9, 15
+JOB_OBJECT_MSG_JOB_MEMORY_LIMIT = 10
+ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_ALREADY_EXISTS = 2, 5, 32, 183
+WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0x00000000, 0x00000102, 0xFFFFFFFF
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+PROC_PIDTBSDINFO, RUSAGE_INFO_V1 = 3, 1
+_layers: dict = {}
+
+
+class Lock:
+    """An advisory lock on a file in the state folder; it binds only processes that use Turnstile. Linux and macOS: an
+    flock on a descriptor opened now, which the job inherits (pass_fds), so its processes keep the lock after Turnstile
+    is killed. Windows: the file opened with no sharing, so no second open succeeds while any handle to it lives; the
+    job's internal step inherits the handle (handle_list), passes it on to the job and keeps it until the job has ended."""
+
+    def __init__(self, path: Path):
+        self.path, self.handle = path, None
+        self.file = open(path, "a") if SYSTEM != "windows" else None
+
+    def take(self, wait: bool = False) -> bool:
+        if self.file is not None:
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+        while True:
+            self.handle = win32().open_alone(self.path)
+            if self.handle is not None or not wait:
+                return self.handle is not None
+            time.sleep(0.05)
+
+    def release(self) -> None:
+        if self.file is not None:
+            fcntl.flock(self.file, fcntl.LOCK_UN)
+        else:
+            self.close()
+
+    def keep(self) -> int:
+        """What the job inherits: the descriptor, or on Windows the handle."""
+        return self.file.fileno() if self.file is not None else self.handle
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+        elif self.handle is not None:
+            win32().close(self.handle)
+            self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def win32() -> "Win32":
+    if "win32" not in _layers:
+        _layers["win32"] = Win32()
+    return _layers["win32"]
+
+
+def reader():
+    """The process readers: libproc on macOS, /proc on Linux (for TURNSTILE_LAYER=session)."""
+    if "reader" not in _layers:
+        _layers["reader"] = MacReader() if SYSTEM == "macos" else ProcReader()
+    return _layers["reader"]
+
+
+def layer_problem(cfg: dict) -> str | None:
+    """groups_problem() on Windows and macOS: None when the layer can run a job with its caps here, else why not."""
+    if LAYER == "none":
+        return f"Turnstile runs on Linux, Windows and macOS, not on {SYSTEM}"
+    try:
+        if LAYER == "windows":
+            win32()
+        else:
+            reader().members(os.getsid(0), {os.getpid()})
+    except (OSError, AttributeError) as error:
+        return f"the {SYSTEM} process readers cannot be used ({error})"
+    if cfg.get("memory_groups", True) and LAYER == "session" and not machine_threads():
+        return "the processor's thread count cannot be read, so the job's processor limit cannot be set"
+    return None
+
+
+def reserved_running_elsewhere(units: list[str]) -> str | None:
+    """reserved_running() on Windows, where a unit is a Task Scheduler task's name, read with PowerShell's
+    Get-ScheduledTask (Running or Queued: running; Ready or Disabled: ended), and on macOS, where it is a launchd label,
+    read with `launchctl list LABEL` (a PID while the job runs, none once it has ended). Anything else, a failed call
+    or a label launchd does not know included, counts as unreadable."""
+    unreadable, running = "the state of the reserved runs cannot be read", []
+    try:
+        if SYSTEM == "windows":
+            names = ",".join("'" + u.replace("'", "''") + "'" for u in units)
+            script = ("foreach ($n in @(" + names + ")) { try { [string](Get-ScheduledTask -TaskName $n -ErrorAction Stop).State }"
+                      " catch { 'unreadable' } }")
+            r = subprocess.run([UNITCTL, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
+                               timeout=60)
+            states = r.stdout.split()
+            if r.returncode != 0 or len(states) != len(units) or any(s not in ("Running", "Queued", "Ready", "Disabled")
+                                                                     for s in states):
+                return unreadable
+            running = [u for u, s in zip(units, states) if s in ("Running", "Queued")]
+        else:
+            for u in units:
+                r = subprocess.run([UNITCTL, "list", u], capture_output=True, text=True, timeout=20)
+                if r.returncode != 0:
+                    return unreadable
+                if re.search(r'"PID"\s*=\s*\d+', r.stdout):
+                    running.append(u)
+    except (OSError, subprocess.SubprocessError):
+        return unreadable
+    return f"reserved run {running[0]} is running" if running else None
+
+
+def job_name(name: str) -> str:
+    """The Windows job object's name, in the session's namespace."""
+    return f"Local\\{name}"
+
+
+def job_count(name: str) -> int | None:
+    """The live processes of the named Windows job object: 0 once it is gone, None when that cannot be read, as for a
+    name that is empty, is not text or has a NUL in it (a damaged record's): ctypes would pass the part before the NUL,
+    so the count would be another job's, or 0 for a job that may still run, and what Windows answers for an empty name
+    has not been tried."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return None
+    return win32().job_count(name) if SYSTEM == "windows" else None
+
+
+def signal_session(session: int, signum: int, members=None) -> int:
+    """Every process of the job's session (macOS), or the members given: continued first, since option A may have
+    stopped it and a stopped process would not act on the signal, then sent signum. When the session's membership
+    cannot be read whole, the processes that could be read as its members are signalled. Returns how many processes a
+    signal reached."""
+    if members is None:
+        try:
+            members = reader().members(session, {session})
+        except OSError as error:  # Unreadable: those read as the session's are in it
+            members = getattr(error, "members", [])
+    reached = 0
+    for pid in members:
+        went = False
+        for s in ((signal.SIGCONT, signum) if signum != signal.SIGCONT else (signum,)):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, s)
+                went = True
+        reached += went
+    return reached
+
+
+_continued: set = set()
+
+
+def recover_stopped(record) -> None:
+    """The session layer (macOS): when a job's launcher and its internal step have both gone while the job's session
+    still has processes, those processes are continued (SIGCONT), since the step may have stopped them under its
+    processor limit and nothing else would continue them. They then run without the step's caps, which ended with it,
+    and their grant stays taken until they end. Only the Turnstile commands that wait (run, cap, worker) do this, at
+    every look; status only reads. Turnstile says so once a signal has reached one of the processes; until then it
+    tries again at every look. A session id that has since been given to another session (job_session) is left
+    alone."""
+    if LAYER != "session" or not isinstance(record, dict) or (session := job_session(record)) is None:
+        return
+    if running(record.get("pid"), record.get("pid_started")) or running(record.get("child_pid"), record.get("child_started")):
+        return
+    if session_alive(session) and signal_session(session, signal.SIGCONT) and session not in _continued:
+        _continued.add(session)
+        note("left_stopped_continued", id=record.get("id"), owner=record.get("owner"), session=session)
+        say(f"the launcher and internal step of {record.get('owner', 'another')}'s job have gone; anything they left "
+            "stopped was continued")
+
+
+def recover_stopped_jobs() -> None:
+    """recover_stopped() for every job record that holds a grant (the GPU holder, the slots and the capped jobs) and for
+    every step record (jobs/NAME.step.json), which the internal step writes before it starts the job, so a job is found
+    even when Turnstile was killed before it wrote the job's session. A step record whose job has ended is removed."""
+    if LAYER != "session":
+        return
+    steps = sorted((STATE / "jobs").glob("*.step.json"))
+    for p in [STATE / "holder.json", *sorted((STATE / "slots").glob("*.json")), *sorted((STATE / "capped").glob("*.json")),
+              *steps]:
+        state, record = record_state(p)
+        if state == "ok":
+            with contextlib.suppress(OSError):
+                recover_stopped(record)
+                if p in steps and not job_alive(record):
+                    p.unlink(missing_ok=True)
+
+
+def start_step(step: list[str], keep: tuple[int, ...]) -> subprocess.Popen:
+    """Start the internal step: in a session of its own (macOS), or in a process group of its own (Windows), so a
+    polite stop can reach it and the job together; the lock descriptors or handles are passed to it."""
+    if LAYER != "windows":
+        return subprocess.Popen(step, pass_fds=keep, start_new_session=True)
+    for h in keep:
+        os.set_handle_inheritable(h, True)
+    try:
+        info = subprocess.STARTUPINFO(lpAttributeList={"handle_list": list(keep)}) if keep else None
+        return subprocess.Popen(step, creationflags=CREATE_NEW_PROCESS_GROUP, startupinfo=info, close_fds=True)
+    finally:
+        for h in keep:
+            with contextlib.suppress(OSError):
+                os.set_handle_inheritable(h, False)
+
+
+def open_job_when_made(child: subprocess.Popen, name: str):
+    """A handle to the job object the internal step makes, opened by its name once it exists; None if the step ends
+    first, or after 30 s. Turnstile keeps it while it waits, so the job stays nameable, and ends the job through it."""
+    w, until = win32(), time.monotonic() + 30
+    while time.monotonic() < until and child.poll() is None:
+        job = w.open_job(name)
+        if job:
+            return job
+        time.sleep(0.05)
+    return None
+
+
+def job_lock(held: dict):
+    """The lock, kept in held (one per wait), that keeps a stop and the end of the wait apart on Windows (stop_job,
+    wait_for_job): a stop under way when the wait ends finishes before the job object's handle is closed. Re-entrant,
+    since a stop from a signal handler runs in the main thread, which may be the one holding it."""
+    return held.setdefault("lock", threading.RLock())
+
+
+def stop_job(child: subprocess.Popen, record: dict, signum: int, held: dict) -> None:
+    """Stop the whole job. macOS: every process of its session gets the signal. Windows: a polite stop is CTRL_BREAK
+    to the internal step's process group, which only console programs on Turnstile's console receive; KILL ends every
+    process of the job object with 137, through Turnstile's handle to it or, without one, a handle opened now by the
+    job object's name. Should the job object be out of reach even so, only the step is ended, and Turnstile says so:
+    the job's own processes may still run, and the lock they inherited keeps their grant taken while they do. Once the
+    wait has seen the job object count no process (wait_for_job), a stop sends nothing: no handle to it is used, and one
+    lock keeps a stop under way and the wait's end apart (job_lock). A session
+    id that has since been given to another session (job_session) gets nothing, nor, once Turnstile has waited for the
+    step, one job_session cannot tell from another's (sure)."""
+    if LAYER != "windows":
+        session = job_session(record, sure=child.returncode is not None) if "session" in record else child.pid
+        if session:
+            signal_session(session, signum)
+        return
+    with job_lock(held):
+        if held.get("ended"):  # the wait has seen the job object count no process: nothing is left to stop
+            return
+        w = win32()
+        if signum != KILL:
+            w.ctrl_break(child.pid)
+            return
+        if not held.get("job") and record.get("job"):
+            with contextlib.suppress(OSError):
+                held["job"] = w.open_job(record["job"])
+        if held.get("job") and w.terminate(held["job"], 137):
+            return
+        with contextlib.suppress(OSError):
+            child.kill()
+    note("job_object_out_of_reach", id=record.get("id"), owner=record.get("owner"))
+    say("the job object could not be reached, so only the internal step was ended; the job's own processes may still "
+        "run, and their grant stays taken while they hold its lock")
+
+
+def wait_for_job(record: dict, held: dict) -> None:
+    """Keep the grant until every process of the job has ended: on macOS until its session is empty, on Windows until
+    the job object counts no process (through Turnstile's handle to it, opened by the job object's name while it has
+    none). A count that cannot be read keeps the grant. The count is read about every fifth of a second, so a grant
+    comes free a moment after the job's last process has ended, not at once. On macOS, should the step have been
+    killed, anything it stopped is continued: at each reading, each member not continued yet, unless job_session cannot
+    tell the session from another's; at a reading that cannot be read whole, the members it did read are continued, and
+    they stay near (settled) at the next reading. On Windows the end of the wait takes the lock that a stop takes
+    (job_lock)."""
+    since, said, unread = time.monotonic(), False, False
+
+    def waiting(readable: bool) -> None:
+        nonlocal said, unread
+        if not readable and not unread:
+            say("the job's process count cannot be read; keeping its grant until it can be")
+            note("job_count_unreadable", id=record.get("id"), owner=record.get("owner"))
+            unread = True
+        elif readable and not said and time.monotonic() - since > 1:
+            say("the job's main process ended; waiting for its other processes before releasing")
+            note("waiting_for_processes", id=record.get("id"), owner=record.get("owner"))
+            said = True
+
+    if LAYER == "windows":
+        w, lock = win32(), job_lock(held)
+        while True:
+            with lock:
+                if not held.get("job") and record.get("job"):
+                    with contextlib.suppress(OSError):
+                        held["job"] = w.open_job(record["job"])
+                job = held.get("job")
+            try:
+                count = w.active(job) if job else w.job_count(record["job"])
+            except OSError:
+                count = None
+            if count == 0:
+                break
+            waiting(count is not None)
+            time.sleep(0.2)
+        with lock:  # a stop under way finishes first
+            held["ended"] = True  # before the handle is closed: from here on no stop uses it (stop_job)
+            if held.get("job"):
+                w.close(held["job"])
+        return
+    session = job_session(record)
+    last, woken = {session}, set()  # the members of the last reading (at first the session's own id); those continued
+    while session is not None and job_session(record) == session:
+        try:
+            members, readable = reader().members(session, last), True
+        except OSError as error:  # cannot be read whole: the grant stays, and Turnstile says so
+            members, readable = list(getattr(error, "members", ())), False
+        if readable and not members:
+            break
+        if (fresh := [p for p in members if p not in woken]) and job_session(record, sure=True) == session:
+            # Each member once, whether a signal reached it or not: one Turnstile may not signal is another user's,
+            # which the step, with the same rights, cannot stop either; one that has ended needs nothing.
+            signal_session(session, signal.SIGCONT, fresh)
+            woken.update(fresh)
+        last = set(members) if readable else last | set(members)
+        waiting(readable)
+        time.sleep(0.2)
+
+
+def step_result(path: Path, token: str) -> dict | None:
+    """The internal step's result for this job, or None when there is none or it is not one the step writes: a JSON
+    object carrying this job's token, with a refusal's text (not empty), or an exit status (an integer) and the cap's
+    fields of the right types; a peak use, when there is one, a whole number in either case. A result left from an earlier job, a foreign file and a damaged one are all None."""
+    done = read_json(path)
+    if not isinstance(done, dict) or done.get("token") != token:
+        return None
+
+    def whole(x) -> bool:
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    if not (done.get("peak_bytes") is None or whole(done["peak_bytes"])):
+        return None
+    if "refused" in done:
+        return done if isinstance(done["refused"], str) and done["refused"] else None
+
+    flags = ("memory_cap_reached", "stopped_unreadable", "usage_unread")
+    if not whole(done.get("exit")) or not isinstance(done.get("memory_cap_reached"), bool) \
+            or any(not isinstance(done.get(f, False), bool) for f in flags):
+        return None
+    return done
+
+
+def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple[int, ...] = (), on_start=None,
+                   on_overrun=None) -> int:
+    """run_child() on Windows and macOS: the job runs under the internal step, `turnstile.py _job`, which keeps the
+    job's caps (when memory groups are on in the settings) and writes the job's result. Returns the job's exit status
+    once every process of the job has ended; as on Linux, a failure after the job has started never ends the wait early,
+    and the polite stop and the kill reach every process of the job. The result counts only when it is the step's own
+    for this job (step_result): one left from an earlier job is removed before the step starts, and when it is missing
+    or not the step's, the status is the step's own exit status, and whether the cap was reached is marked unverified.
+    On the session layer the spec also names the step record, the step's own record of the job's session, written
+    before the job starts (recover_stopped_jobs reads it); it is removed after the wait."""
+    cfg = config()
+    name = record.get("unit") or f"turnstile-{record['id']}"
+    (STATE / "jobs").mkdir(parents=True, exist_ok=True)
+    result, step_record = STATE / "jobs" / f"{name}.json", STATE / "jobs" / f"{name}.step.json"
+    with contextlib.suppress(OSError):
+        result.unlink(missing_ok=True)  # never an earlier job's result for this one
+    token = os.urandom(8).hex()
+    capped = bool(cfg.get("memory_groups", True))
+    spec = {"name": name, "result": str(result), "token": token, "keep": list(keep), "cpu": capped,
+            "ram_bytes": max(1, int(record["ram_gib"] * GIB)) if capped and record.get("ram_gib") else None}
+    if LAYER == "session":  # the step's own record of the job's session, for recover_stopped_jobs
+        spec.update(step_record=str(step_record), launcher=os.getpid(), launcher_started=proc_start(os.getpid()))
+    step = [sys.executable, str(Path(__file__).resolve()), "_job", "--spec", json.dumps(spec), "--", *cmd]
+    child, pending, held, finished, timer = None, [], {}, threading.Event(), None
+
+    def stop(signum):
+        if not finished.is_set():  # once every process of the job has ended, a stop has nothing to reach
+            stop_job(child, record, signum, held)
+
+    def forward(signum, _frame):
+        if child is None:
+            pending.append(signum)
+        else:
+            stop(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, *([signal.SIGBREAK] if SYSTEM == "windows" else [])):
+        signal.signal(signum, forward)
+    try:
+        child = start_step(step, keep)
+    except (OSError, ValueError) as error:  # nothing started, so nothing to wait for
+        return refused_at_start(record, error)
+    try:
+        # First, before anything that can raise: the wait below needs the job's session or job object.
+        record.update(child_pid=child.pid, scope=None, **({"job": job_name(name)} if LAYER == "windows" else {"session": child.pid}))
+        record["child_started"] = proc_start(child.pid)
+        for signum in pending:
+            stop(signum)
+        if LAYER == "windows":
+            held["job"] = open_job_when_made(child, job_name(name))
+        if on_start:
+            try:
+                on_start()
+            except OSError as error:
+                say(f"the job started, but its record could not be written ({type(error).__name__}); it keeps its grant "
+                    "until all its processes have ended")
+
+        def overrun():
+            note("overrun", **{k: record.get(k) for k in ("id", "owner", "max_minutes")})
+            if on_overrun:
+                on_overrun(stop, finished)
+                return
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                notify(f"{record['owner']}: job {record['id']} is past its declared {record['max_minutes']} min; it keeps running until the owner decides")
+
+        timer = threading.Timer(max_minutes * 60, overrun)
+        timer.daemon = True
+        timer.start()
+        code = child.wait()
+    finally:
+        child.wait()
+        wait_for_job(record, held)
+        finished.set()
+        if timer:
+            timer.cancel()
+        with contextlib.suppress(OSError):
+            step_record.unlink(missing_ok=True)
+    code = 128 - code if code < 0 else code
+    done = step_result(result, token)
+    with contextlib.suppress(OSError):
+        result.unlink(missing_ok=True)
+    if done is None:
+        record["result_unverified"] = True
+        note("step_result_unverified", id=record.get("id"), owner=record.get("owner"), exit=code)
+        say(f"the internal step left no result of its own for this job; the status is the step's ({code}), and whether "
+            "the job reached its memory cap is not known")
+        done = {}
+    elif "refused" in done:
+        say(f"refused: {done['refused']}; the job did not start")
+        code = 2
+    else:
+        code = done["exit"]
+    record["exit"] = code
+    record["peak_gib"] = round(done["peak_bytes"] / GIB, 2) if done.get("peak_bytes") else None
+    if done.get("memory_cap_reached"):
+        record["memory_cap_reached"] = True
+        note("memory_cap_reached", **{k: record.get(k) for k in ("id", "owner", "ram_gib", "peak_gib")})
+        say(f"the job reached its memory cap of {record.get('ram_gib')} GiB and was stopped, alone; the terminal and other "
+            "jobs were not touched. Give it fewer parallel workers or a higher --ram within the settings' maximum.")
+    if done.get("stopped_unreadable"):
+        record["stopped_unreadable"] = True
+        note("usage_unreadable_stopped", id=record.get("id"), owner=record.get("owner"))
+        say(f"the job was stopped: the use of one of its processes could not be read for {UNREAD_SECONDS:g} s, so its "
+            "caps could not be kept")
+    elif done.get("usage_unread"):
+        note("usage_unread", id=record.get("id"), owner=record.get("owner"))
+        say("the use of one of the job's processes could not be read for a moment; it counted at its last reading then")
+    return code
+
+
+class Duty:
+    """Option A, macOS's processor limit: the job's processes may use `cores` threads' worth of processor time on
+    average. Once they are ahead of that they are stopped (SIGSTOP) until they are back under it, then continued
+    (SIGCONT); an idle spell banks at most BURST_SECONDS of the limit's time as credit. Each process's own time is
+    counted, and so is the time of the children it has waited for, which the system adds to the parent's children's
+    time; so a child that starts and ends between two samples is still counted, through its parent. A child counted
+    while it lived leaves its time as a credit with its parent, which offsets only the growth of the parent's children's
+    time, never the parent's own: so a child is not counted again when its parent waits for it, and a child its parent
+    never waits for leaves the parent's own time charged in full. Not counted: the time a child spends after its last
+    sample when its parent has ended before it (the system then waits for it, outside the job)."""
+
+    def __init__(self, cores: float):
+        self.cores, self.debt, self.at, self.seen, self.counted = cores, 0.0, None, {}, {}
+
+    def ahead(self, cpu: dict[int, tuple[float, float]], at: float, parents: dict | None = None, members=None) -> bool:
+        """Given each readable process's processor seconds so far (its own, and its waited-for children's), each one's
+        parent, every process of the job now (by default those in cpu) and the time now, whether the job is ahead of its
+        limit. A process seen for the first time after the first sample counts all its time since it started; one that
+        cannot be read now keeps its last reading until it can be read again or has gone; one whose parent cannot be
+        read now keeps the parent it had."""
+        parents = parents or {}
+        live = set(cpu) | set(members or ())
+        gone = [p for p in self.seen if p not in live]
+        while gone:  # gone: when its parent waits for it, the parent's children's time grows; children first, so a
+            # grandchild's time reaches the parent through a child that went in the same interval
+            leaves = [p for p in gone if not any(self.seen[q][1] == p for q in gone)] or gone[:1]
+            for pid in leaves:
+                (own, children), parent = self.seen.pop(pid)
+                left = self.counted.pop(pid, 0.0)
+                if parent is not None:
+                    self.counted[parent] = self.counted.get(parent, 0.0) + own + children + left
+                gone.remove(pid)
+        for pid in [p for p in self.counted if p not in live]:  # a parent outside the job
+            del self.counted[pid]
+        used = 0.0
+        if self.at is not None:
+            for pid, (own, children) in cpu.items():
+                was_own, was_children = self.seen.get(pid, ((0.0, 0.0), None))[0]
+                grown = max(0.0, children - was_children)
+                again = min(grown, self.counted.get(pid, 0.0))  # its waited-for children's time, counted while they lived
+                if again:
+                    self.counted[pid] -= again
+                used += max(0.0, own - was_own) + grown - again
+        for pid, t in cpu.items():
+            parent = parents.get(pid)
+            self.seen[pid] = (t, parent if parent is not None else self.seen.get(pid, (None, None))[1])
+        elapsed = 0.0 if self.at is None else max(0.0, at - self.at)
+        self.at = at
+        self.debt = max(-BURST_SECONDS * self.cores, self.debt + used - self.cores * elapsed)
+        return self.debt > 0
+
+
+def session_step(spec: dict, command: list[str]) -> int:
+    """The internal step on macOS. Turnstile started it as the leader of a new session (cmd_job refuses otherwise); it
+    starts the job in that session and stays until every process of the session has ended. Every TICK it samples the
+    processes: past the memory cap (their physical footprint summed) every one of them is killed, and killed again at
+    every sample until the session is empty, so a process started after the first kill does not survive either, and the
+    job ends with 137; with the processor limit on (half the machine's threads, or spec["cores"]), option A stops and
+    continues them (Duty), and a job whose limit cannot be set, the thread count unreadable, does not start (2). A process whose use cannot be read counts at its last reading; once the use of a live one,
+    or the session's membership, has been unreadable for UNREAD_SECONDS the caps cannot be kept, so the job is stopped
+    the same way, with 137. A session whose membership cannot be read is never taken for an empty one. A polite stop is
+    Turnstile's to send to every process of the session (signal_session); when this step receives one it stops
+    stopping. Nothing it stopped is left stopped while it runs; if it is killed, Turnstile continues them
+    (wait_for_job), or, with Turnstile gone too, the next Turnstile run, cap or worker command
+    (recover_stopped_jobs), which finds the job through the step record: written to spec["step_record"] before the job
+    starts, so the job is found even when Turnstile was killed before it wrote the job's session; when it cannot be
+    written the job does not start (2). A command that cannot be started is a refusal, 2. The result goes to
+    spec["result"] before it exits."""
+    me, rd, polite = os.getpid(), reader(), threading.Event()
+    sid = os.getsid(0)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: polite.set())
+
+    def refuse(why: str) -> int:  # nothing started: a refusal, as for a request refused before its wait
+        with contextlib.suppress(OSError):
+            write_json(Path(spec["result"]), {"token": spec.get("token"), "refused": why})
+        return 2
+
+    cores = spec.get("cores")
+    if cores is None and spec.get("cpu"):
+        if not (threads := machine_threads()):
+            return refuse("the machine's thread count cannot be read, so the processor limit cannot be set")
+        cores = threads / 2
+    duty = Duty(cores) if cores else None
+    code, peak, capped, unreadable, unread_seen, paused = None, 0, False, False, False, set()
+    known, last, unread = set(), {}, {}  # the members last read; each one's last usage; since when a reading has failed
+
+    def send(pid, signum):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signum)
+
+    def ours(pid) -> bool:
+        try:
+            return os.getsid(pid) == sid
+        except OSError:
+            return False
+
+    if spec.get("step_record"):
+        try:
+            write_json(Path(spec["step_record"]), {"id": spec["name"], "pid": spec["launcher"],
+                                                   "pid_started": spec.get("launcher_started"), "child_pid": me,
+                                                   "child_started": proc_start(me), "session": sid})
+        except OSError as error:
+            return refuse(f"the step record cannot be written ({error})")
+    try:
+        payload = subprocess.Popen(command, pass_fds=tuple(spec.get("keep", ())))
+    except (OSError, ValueError) as error:
+        return refuse(f"the command cannot be started ({error})")
+    try:
+        while True:
+            at = time.monotonic()
+            if code is None and (r := payload.poll()) is not None:
+                code = 128 - r if r < 0 else r
+            try:
+                members = [p for p in rd.members(sid, known | paused | {payload.pid}) if p != me]
+                known = set(members)
+                unread.pop("members", None)
+            except OSError:
+                unread.setdefault("members", at)
+                members = [p for p in sorted(known | paused | {payload.pid}) if ours(p)]
+            if code is not None and not members and "members" not in unread:
+                break
+            used = {}
+            for p in members:
+                if (u := rd.usage(p)) is not None:
+                    used[p] = last[p] = u
+                    unread.pop(p, None)
+                elif alive(p):  # a process that ended between the two readings is not an unreadable one
+                    unread.setdefault(p, at)
+            for p in [p for p in unread if p != "members" and p not in members]:
+                del unread[p]
+            unread_seen = unread_seen or bool(unread)
+            footprint = sum(last[p][2] for p in members if p in last)
+            last = {p: last[p] for p in members if p in last}
+            peak = max(peak, footprint)
+            if spec.get("ram_bytes") and footprint > spec["ram_bytes"]:
+                capped = True
+            if not capped and any(at - since >= UNREAD_SECONDS for since in unread.values()):
+                unreadable = True
+            if capped or unreadable:
+                for p in members:  # at every sample until the session is empty, so a later process is killed too
+                    send(p, KILL)
+            elif duty is not None:
+                ahead = duty.ahead({p: u[:2] for p, u in used.items()}, at, {p: u[3] for p, u in used.items()},
+                                   members) and not polite.is_set()
+                for p in members:
+                    if ahead and p not in paused:
+                        send(p, signal.SIGSTOP)
+                        paused.add(p)
+                    elif not ahead and p in paused:
+                        send(p, signal.SIGCONT)
+                        paused.discard(p)
+            paused &= set(members)
+            time.sleep(TICK)
+    finally:
+        for p in paused:
+            send(p, signal.SIGCONT)
+    done = {"token": spec.get("token"), "exit": 137 if capped or unreadable else code, "memory_cap_reached": capped,
+            "stopped_unreadable": unreadable and not capped, "usage_unread": unread_seen, "peak_bytes": peak or None}
+    with contextlib.suppress(OSError):
+        write_json(Path(spec["result"]), done)
+    return done["exit"]
+
+
+def windows_step(spec: dict, command: list[str]) -> int:
+    """The internal step on Windows. It makes the job object (no breakaway, no kill on close, so the job outlives a
+    killed Turnstile), sets its caps (committed memory; processor rate with a hard cap), ties a completion port to it,
+    joins it, and only then starts the job, which joins it too; it stays until it is the job's last process. At the
+    memory cap Windows refuses the allocation; when Windows also reports the cap on the port, the step writes the
+    result and ends the whole job, itself included, with 137. Windows does not guarantee that report (Microsoft:
+    delivery to the completion port is not guaranteed); without it the job ends with its own status, whatever it made
+    of the refused allocation, and the result does not mark the cap. A cap that cannot be set, or a command that cannot
+    be started, refuses the job (exit 2); in the second case nothing of the job has run."""
+    w, result = win32(), Path(spec["result"])
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_: None)  # the polite stop is for the job; this step stays to the end
+    try:
+        job = w.create_job(job_name(spec["name"]))
+        if spec.get("ram_bytes"):
+            w.limit_memory(job, spec["ram_bytes"])
+        if spec.get("cpu"):
+            w.limit_cpu(job, CPU_RATE)
+        port = w.watch(job)
+        w.assign_self(job)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            write_json(result, {"token": spec.get("token"), "refused": f"the job's caps cannot be set ({error})"})
+        return 2
+    keep = list(spec.get("keep", ()))
+    for h in keep:
+        os.set_handle_inheritable(h, True)
+    info = subprocess.STARTUPINFO(lpAttributeList={"handle_list": keep}) if keep else None
+    try:
+        payload = subprocess.Popen(command, startupinfo=info, close_fds=True)
+    except (OSError, ValueError) as error:  # not found, or a command line Windows will not take: nothing started
+        with contextlib.suppress(OSError):
+            write_json(result, {"token": spec.get("token"), "refused": f"the command cannot be started ({error})"})
+        return 2
+    code, capped = None, False
+    while True:
+        if w.message(port, 100) == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT:
+            capped = True
+            break
+        if code is None and payload.poll() is not None:
+            code = payload.returncode
+            with contextlib.suppress(AttributeError, OSError):
+                payload._handle.Close()  # a handle still open keeps the exited process in the job's count
+        if code is not None and w.active(job) <= 1:
+            break
+    while not capped and (message := w.message(port, 0)) is not None:  # a report that came as the last process ended
+        capped = message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
+    done = {"token": spec.get("token"), "exit": 137 if capped else code, "memory_cap_reached": capped,
+            "peak_bytes": w.peak(job)}
+    with contextlib.suppress(OSError):
+        write_json(result, done)
+    if capped:
+        w.terminate(job, 137)  # every process of the job, this step included
+    return done["exit"]
+
+
+def step_problem(spec, command: list[str]) -> str | None:
+    """Why the internal step must not run: it runs only as Turnstile starts it (run_supervised), on the Windows or the
+    session layer, with a spec of the shape run_supervised writes and a command, and on the session layer as the
+    leader of a session of its own, so that it samples, stops and kills only the job's own processes. A guard against
+    accidental use, not a boundary against a process of the same user."""
+    if LAYER not in ("windows", "session"):
+        return f"the internal step runs only under Turnstile on Windows and macOS, not on the {LAYER} layer"
+
+    def number(x, kinds=int) -> bool:
+        return isinstance(x, kinds) and not isinstance(x, bool)
+
+    if not (isinstance(spec, dict) and all(isinstance(spec.get(k), str) and spec[k] for k in ("name", "result", "token"))
+            and isinstance(spec.get("keep"), list) and all(number(h) and h >= 0 for h in spec["keep"])
+            and isinstance(spec.get("cpu"), bool)
+            and (spec.get("ram_bytes") is None or (number(spec["ram_bytes"]) and spec["ram_bytes"] > 0))
+            and (spec.get("cores") is None or (number(spec["cores"], (int, float)) and 0 < spec["cores"] < float("inf")))
+            and (spec.get("step_record") is None or (isinstance(spec["step_record"], str) and spec["step_record"]
+                                                     and number(spec.get("launcher")) and spec["launcher"] > 0
+                                                     and (spec.get("launcher_started") is None
+                                                          or isinstance(spec["launcher_started"], str))))):
+        return "its spec is not one Turnstile writes"
+    if not command:
+        return "it was given no command"
+    if LAYER == "session" and os.getsid(0) != os.getpid():
+        return "it must lead a session of its own, as Turnstile starts it, so that it reaches only the job's processes"
+    return None
+
+
+def windows_finds(name: str) -> bool:
+    """Whether Windows itself would find this program, where PATH and PATHEXT (shutil.which) do not: Microsoft's
+    CreateProcessW page, which Python's subprocess calls, looks for a name without a directory in the directory of the
+    program that starts it (Turnstile's Python), the current directory, the system directory, the 16-bit system
+    directory, the Windows directory and then PATH, adding .exe to a name without an extension. A name that ends with
+    a period is looked for as it is, on every Python (before 3.14 pathlib gives it no suffix). A place that cannot be
+    read (is_file raises for a folder that cannot be searched, or a name too long) is passed over: the same user's
+    search could not read it either (inferred; not tried on Windows)."""
+    def there(p: Path) -> bool:
+        try:
+            return p.is_file()
+        except (OSError, ValueError):
+            return False
+
+    file = name if name.endswith(".") or Path(name).suffix else name + ".exe"
+    if Path(name).name != name:
+        return there(Path(file))
+    root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    places = [Path(sys.executable).parent, Path.cwd(), root / "System32", root / "System", root,
+              *(Path(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d)]
+    return any(there(place / file) for place in places)
+
+
+def cmd_job(a) -> int:
+    """The internal step on Windows and macOS; Turnstile starts it, never a person (step_problem refuses otherwise)."""
+    try:
+        spec = json.loads(a.spec)
+    except ValueError:
+        spec = None
+    why = step_problem(spec, a.command)
+    if why:
+        print(f"turnstile: refused: the internal step ({why})", file=sys.stderr)
+        return 2
+    return windows_step(spec, a.command) if LAYER == "windows" else session_step(spec, a.command)
+
+
+class Unreadable(OSError):
+    """A session's membership that cannot be read whole (settled); members are the processes read as the session's."""
+
+    def __init__(self, text: str, members: list[int]):
+        super().__init__(text)
+        self.members = members
+
+
+def settled(members: list[int], unread: list[int], near, reader) -> list[int]:
+    """A reader's answer for a session: its processes (members), or Unreadable, so that the membership counts as
+    unreadable, when a process whose session cannot be read (unread) may be the session's: one of near, or a child, by
+    the parent the reader gives it, of one of near or of a member just read. near is what the caller knows of the
+    session already: for the wait, the members it last read; for the internal step, those, the processes it stopped
+    and the job's own; for session_alive, signal_session and the wait's first reading, the session's id alone; for the
+    layer check, Turnstile's own pid. Any other is left out, so another user's process that cannot be read never makes
+    every session unreadable. Left out too, though it may be the job's: a child whose parent cannot be read either (on
+    Linux every process whose /proc entry is hidden, ProcReader.parent), and a child whose parent is neither near nor a
+    member, such as one whose parent has ended, so that the system gave it to pid 1 or a subreaper."""
+    close = {*near, *members}
+    for pid in unread:
+        if pid in close or reader.parent(pid) in close:
+            raise Unreadable(f"the session of process {pid}, which may be the job's, cannot be read", members)
+    return members
+
+
+class ProcReader:
+    """The process readers on Linux, from /proc, for the session layer under TURNSTILE_LAYER=session (tests)."""
+
+    def members(self, session: int, near=()) -> list[int]:
+        """The session's processes that are not zombies, read from /proc (one that has gone is left out). A process
+        whose /proc entry cannot be read (another user's, under hidepid) is placed by getsid, which Linux answers
+        without permission but which cannot tell a zombie: such a process is listed while it is one, until its parent
+        reaps it, as a member whose use cannot be read. One that getsid cannot place either is settled() with near."""
+        out, unread = [], []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            pid = int(stat.parent.name)
+            try:
+                text = stat.read_text(encoding="latin-1")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                try:
+                    if os.getsid(pid) == session:
+                        out.append(pid)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    unread.append(pid)
+                continue
+            fields = text[text.rfind(")") + 2:].split()
+            if len(fields) > 3 and fields[3] == str(session) and fields[0] != "Z":
+                out.append(pid)
+        return settled(out, unread, near, self)
+
+    def parent(self, pid: int) -> int | None:
+        """The parent pid, from /proc/PID/stat; None when that cannot be read. /proc hides a process's files alike, so
+        a process whose session cannot be read here never has a parent that can be: it is close to a session
+        (settled) only when it is itself near."""
+        u = self.usage(pid)
+        return None if u is None else u[3]
+
+    def usage(self, pid: int) -> tuple[float, float, int, int] | None:
+        """Processor seconds used, its own (utime and stime) and those of the children it has waited for (cutime and
+        cstime), resident bytes and the parent pid; None when they cannot be read."""
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="latin-1")
+            pages = int(Path(f"/proc/{pid}/statm").read_text().split()[1])
+            fields = text[text.rfind(")") + 2:].split()
+            tick = os.sysconf("SC_CLK_TCK")
+            own, children = int(fields[11]) + int(fields[12]), int(fields[13]) + int(fields[14])
+            return own / tick, children / tick, pages * os.sysconf("SC_PAGE_SIZE"), int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def start(self, pid: int) -> str | None:
+        return proc_start(pid)
+
+
+class ProcBsdInfo(ctypes.Structure):
+    """struct proc_bsdinfo (XNU sys/proc_info.h); MAXCOMLEN is 16 (sys/param.h)."""
+    _fields_ = ([(n, ctypes.c_uint32) for n in ("pbi_flags", "pbi_status", "pbi_xstatus", "pbi_pid", "pbi_ppid", "pbi_uid",
+                                               "pbi_gid", "pbi_ruid", "pbi_rgid", "pbi_svuid", "pbi_svgid", "rfu_1")]
+                + [("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32)]
+                + [(n, ctypes.c_uint32) for n in ("pbi_nfiles", "pbi_pgid", "pbi_pjobc", "e_tdev", "e_tpgid")]
+                + [("pbi_nice", ctypes.c_int32), ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64)])
+
+
+class RusageInfoV1(ctypes.Structure):
+    """struct rusage_info_v1 (XNU sys/resource.h): rusage_info_v0's fields, then the times of the children the process
+    has waited for, which XNU adds up as each one is waited for, its own children's included (kern_resource.c,
+    update_rusage_info_child). Its times are Mach absolute time."""
+    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+        "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins", "ri_wired_size",
+        "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime", "ri_child_user_time",
+        "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups", "ri_child_pageins",
+        "ri_child_elapsed_abstime")]
+
+
+class MachTimebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+class MacReader:
+    """The process readers on macOS, from libproc and sysctl through ctypes (Apple's libproc.h, sys/proc_info.h,
+    sys/resource.h and mach/mach_time.h): the processes of a session (proc_listallpids, then getsid), their processor
+    time and physical footprint (proc_pid_rusage), start times (proc_pidinfo) and the memory available (hw.memsize times
+    kern.memorystatus_level per cent, the figure memory_pressure prints)."""
+
+    def __init__(self, lib=None):
+        if lib is None:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            for name, restype, argtypes in (
+                    ("proc_listallpids", ctypes.c_int, [ctypes.c_void_p, ctypes.c_int]),
+                    ("proc_pidinfo", ctypes.c_int, [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]),
+                    ("proc_pid_rusage", ctypes.c_int, [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]),
+                    ("mach_timebase_info", ctypes.c_int, [ctypes.c_void_p]),
+                    ("sysctlbyname", ctypes.c_int, [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                                    ctypes.c_size_t])):
+                fn = getattr(lib, name)
+                fn.restype, fn.argtypes = restype, argtypes
+        self.lib = lib
+        base = MachTimebase()
+        if lib.mach_timebase_info(ctypes.byref(base)) != 0 or not base.denom:
+            raise OSError("mach_timebase_info failed")
+        self.nanoseconds = base.numer / base.denom  # per unit of Mach absolute time
+
+    def pids(self) -> list[int]:
+        n = self.lib.proc_listallpids(None, 0)
+        if n <= 0:
+            raise OSError("proc_listallpids failed")
+        buffer = (ctypes.c_int * (n + 64))()
+        n = self.lib.proc_listallpids(buffer, ctypes.sizeof(buffer))
+        if n < 0:
+            raise OSError("proc_listallpids failed")
+        return [p for p in buffer[:n] if p > 0]
+
+    def members(self, session: int, near=()) -> list[int]:
+        """The session's processes, as getsid places them (one that has gone is left out; whether macOS's getsid
+        answers for a zombie has not been tried on macOS); one whose session cannot be read is settled() with near."""
+        out, unread = [], []
+        for pid in self.pids():
+            try:
+                if os.getsid(pid) == session:
+                    out.append(pid)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                unread.append(pid)
+        return settled(out, unread, near, self)
+
+    def parent(self, pid: int) -> int | None:
+        info = self.bsdinfo(pid)
+        return None if info is None else info.pbi_ppid
+
+    def usage(self, pid: int) -> tuple[float, float, int, int | None] | None:
+        """Processor seconds used, its own and those of the children it has waited for, the physical footprint and the
+        parent pid (None when that cannot be read); None when the usage cannot be read."""
+        info = RusageInfoV1()
+        if self.lib.proc_pid_rusage(pid, RUSAGE_INFO_V1, ctypes.byref(info)) != 0:
+            return None
+        own = info.ri_user_time + info.ri_system_time
+        children = info.ri_child_user_time + info.ri_child_system_time
+        bsd = self.bsdinfo(pid)
+        return (own * self.nanoseconds / 1e9, children * self.nanoseconds / 1e9, info.ri_phys_footprint,
+                bsd.pbi_ppid if bsd else None)
+
+    def bsdinfo(self, pid: int) -> ProcBsdInfo | None:
+        info, size = ProcBsdInfo(), ctypes.sizeof(ProcBsdInfo)
+        if self.lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
+            return None
+        return info
+
+    def start(self, pid: int) -> str | None:
+        info = self.bsdinfo(pid)
+        return None if info is None else f"{info.pbi_start_tvsec}.{info.pbi_start_tvusec:06d}"
+
+    def sysctl(self, name: str, ctype):
+        value, size = ctype(), ctypes.c_size_t(ctypes.sizeof(ctype))
+        if self.lib.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0 \
+                or size.value != ctypes.sizeof(ctype):
+            return None
+        return value.value
+
+    def available_gib(self) -> float | None:
+        total, level = self.sysctl("hw.memsize", ctypes.c_uint64), self.sysctl("kern.memorystatus_level", ctypes.c_uint32)
+        return None if not total or level is None else total * level / 100 / GIB
+
+
+class BasicLimit(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32), ("SchedulingClass", ctypes.c_uint32)]
+
+
+class IoCounters(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                                              "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class ExtendedLimit(ctypes.Structure):
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION."""
+    _fields_ = [("BasicLimitInformation", BasicLimit), ("IoInfo", IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+class BasicAccounting(ctypes.Structure):
+    """JOBOBJECT_BASIC_ACCOUNTING_INFORMATION."""
+    _fields_ = [(n, ctypes.c_int64) for n in ("TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime",
+                                             "ThisPeriodTotalKernelTime")] + \
+               [(n, ctypes.c_uint32) for n in ("TotalPageFaultCount", "TotalProcesses", "ActiveProcesses",
+                                              "TotalTerminatedProcesses")]
+
+
+class CpuRateControl(ctypes.Structure):
+    """JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, its union read as CpuRate."""
+    _fields_ = [("ControlFlags", ctypes.c_uint32), ("CpuRate", ctypes.c_uint32)]
+
+
+class AssociatePort(ctypes.Structure):
+    """JOBOBJECT_ASSOCIATE_COMPLETION_PORT."""
+    _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", ctypes.c_void_p)]
+
+
+class MemoryStatusEx(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [(n, ctypes.c_uint64) for n in (
+        "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+        "ullAvailExtendedVirtual")]
+
+
+class FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+HANDLE, BOOL, DWORD = ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint32
+KERNEL32 = {
+    "CreateFileW": (HANDLE, [ctypes.c_wchar_p, DWORD, DWORD, ctypes.c_void_p, DWORD, DWORD, HANDLE]),
+    "CloseHandle": (BOOL, [HANDLE]),
+    "OpenProcess": (HANDLE, [DWORD, BOOL, DWORD]),
+    "WaitForSingleObject": (DWORD, [HANDLE, DWORD]),
+    "GetProcessTimes": (BOOL, [HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]),
+    "GlobalMemoryStatusEx": (BOOL, [ctypes.c_void_p]),
+    "CreateJobObjectW": (HANDLE, [ctypes.c_void_p, ctypes.c_wchar_p]),
+    "OpenJobObjectW": (HANDLE, [DWORD, BOOL, ctypes.c_wchar_p]),
+    "SetInformationJobObject": (BOOL, [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD]),
+    "QueryInformationJobObject": (BOOL, [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD, ctypes.c_void_p]),
+    "AssignProcessToJobObject": (BOOL, [HANDLE, HANDLE]),
+    "GetCurrentProcess": (HANDLE, []),
+    "TerminateJobObject": (BOOL, [HANDLE, ctypes.c_uint]),
+    "CreateIoCompletionPort": (HANDLE, [HANDLE, HANDLE, ctypes.c_size_t, DWORD]),
+    "GetQueuedCompletionStatus": (BOOL, [HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, DWORD]),
+    "GenerateConsoleCtrlEvent": (BOOL, [DWORD, DWORD]),
+    "GetActiveProcessorCount": (DWORD, [ctypes.c_uint16]),
+}
+
+
+class Win32:
+    """Windows, through kernel32 by ctypes (Microsoft's documentation of each call and structure; the values of the
+    constants above from the same pages and from Microsoft's windows-rs bindings of the SDK headers). A call that
+    fails raises OSError with Windows' error code, except where a method says otherwise."""
+
+    def __init__(self, kernel32=None):
+        if kernel32 is None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            for name, (restype, argtypes) in KERNEL32.items():
+                fn = getattr(kernel32, name)
+                fn.restype, fn.argtypes = restype, argtypes
+            self.error = ctypes.get_last_error
+        else:
+            self.error = kernel32.last_error
+        self.k = kernel32
+
+    def failed(self, call: str) -> OSError:
+        return OSError(f"{call} failed (Windows error {self.error()})")
+
+    def close(self, handle) -> None:
+        self.k.CloseHandle(handle)
+
+    def open_alone(self, path: Path):
+        """The file opened with no sharing, or None while another handle to it is open."""
+        h = self.k.CreateFileW(str(path), GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)
+        if h is None or h == INVALID_HANDLE:
+            if self.error() == ERROR_SHARING_VIOLATION:
+                return None
+            raise self.failed(f"CreateFileW on {path}")
+        return h
+
+    def alive(self, pid: int) -> bool:
+        """A process with this pid lives: one that is not ours to open lives too, and so does one whose wait fails
+        (WAIT_FAILED is not an ended process, so the grant stays taken). Not os.kill(pid, 0), which on Windows sends
+        CTRL_C_EVENT."""
+        h = self.k.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not h:
+            return self.error() == ERROR_ACCESS_DENIED
+        try:
+            return self.k.WaitForSingleObject(h, 0) != WAIT_OBJECT_0
+        finally:
+            self.close(h)
+
+    def start(self, pid: int) -> str | None:
+        """The process's creation time (GetProcessTimes), or None."""
+        h = self.k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not h:
+            return None
+        try:
+            times = [FileTime() for _ in range(4)]
+            if not self.k.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
+                return None
+            return str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime)
+        finally:
+            self.close(h)
+
+    def available_gib(self) -> float | None:
+        status = MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(MemoryStatusEx)
+        return status.ullAvailPhys / GIB if self.k.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+
+    def create_job(self, name: str):
+        job = self.k.CreateJobObjectW(None, name)
+        if not job:
+            raise self.failed("CreateJobObjectW")
+        if self.error() == ERROR_ALREADY_EXISTS:
+            self.close(job)
+            raise OSError(f"a job object named {name} exists already")
+        return job
+
+    def set(self, job, info_class: int, info) -> None:
+        if not self.k.SetInformationJobObject(job, info_class, ctypes.byref(info), ctypes.sizeof(info)):
+            raise self.failed(f"SetInformationJobObject ({type(info).__name__})")
+
+    def limit_memory(self, job, ram_bytes: int) -> None:
+        info = ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY
+        info.JobMemoryLimit = ram_bytes
+        self.set(job, JOB_EXTENDED_LIMIT, info)
+
+    def limit_cpu(self, job, rate: int) -> None:
+        info = CpuRateControl(ControlFlags=JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                              CpuRate=rate)
+        self.set(job, JOB_CPU_RATE_CONTROL, info)
+
+    def watch(self, job):
+        """An I/O completion port tied to the job, on which Windows reports the memory cap."""
+        port = self.k.CreateIoCompletionPort(INVALID_HANDLE, None, 0, 1)
+        if not port:
+            raise self.failed("CreateIoCompletionPort")
+        self.set(job, JOB_ASSOCIATE_COMPLETION_PORT, AssociatePort(CompletionKey=job, CompletionPort=port))
+        return port
+
+    def assign_self(self, job) -> None:
+        if not self.k.AssignProcessToJobObject(job, self.k.GetCurrentProcess()):
+            raise self.failed("AssignProcessToJobObject")
+
+    def message(self, port, milliseconds: int) -> int | None:
+        """The next message about the job, or None when none comes within the time."""
+        message, key, overlapped = DWORD(), ctypes.c_size_t(), ctypes.c_void_p()
+        if self.k.GetQueuedCompletionStatus(port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(overlapped),
+                                            milliseconds):
+            return message.value
+        return None
+
+    def active(self, job) -> int:
+        info = BasicAccounting()
+        if not self.k.QueryInformationJobObject(job, JOB_BASIC_ACCOUNTING, ctypes.byref(info), ctypes.sizeof(info), None):
+            raise self.failed("QueryInformationJobObject")
+        return info.ActiveProcesses
+
+    def peak(self, job) -> int | None:
+        info = ExtendedLimit()
+        ok = self.k.QueryInformationJobObject(job, JOB_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info), None)
+        return info.PeakJobMemoryUsed if ok else None
+
+    def open_job(self, name: str):
+        return self.k.OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, 0, name) or None
+
+    def job_count(self, name: str) -> int | None:
+        """The named job's live processes: 0 when no such job exists, None when that cannot be read."""
+        job = self.open_job(name)
+        if not job:
+            return 0 if self.error() == ERROR_FILE_NOT_FOUND else None
+        try:
+            return self.active(job)
+        except OSError:
+            return None
+        finally:
+            self.close(job)
+
+    def terminate(self, job, code: int) -> bool:
+        return bool(self.k.TerminateJobObject(job, code))
+
+    def ctrl_break(self, group: int) -> bool:
+        return bool(self.k.GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group))
+
+    def threads(self) -> int:
+        """The active processors of every processor group (GetActiveProcessorCount with ALL_PROCESSOR_GROUPS)."""
+        n = self.k.GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)
+        if not n:
+            raise self.failed("GetActiveProcessorCount")
+        return n
+
+
+def load_average() -> float | None:
+    """The one-minute load average, to two places, for the self-test's processor check; None where the system gives
+    none (Windows) or it cannot be read."""
+    try:
+        return round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        return None
+
+
+def share_check(used: float | None, threads: int, load: float | None) -> tuple[bool, dict]:
+    """The self-test's processor check, its verdict and facts. A job with every one of the machine's threads busy for
+    4 s should get about half the machine's processor time, its limit's share (half the threads for 4 s): at least half
+    that share, since a job its limit stalls fails too, and at most a quarter over it, plus half a second for the
+    sampling. Short of half the share, either the limit stalled the job or other work had the machine: with the load
+    average before the check (load; None where the system gives none) at or above half the threads, the facts say the
+    machine was busy, so the check can be run again on a quiet one. It fails either way."""
+    allowed = threads / 2 * 4
+    least = allowed / 2
+    facts = {"cpu_seconds": used, "allowed_cpu_seconds": allowed, "least_cpu_seconds": least,
+             "uncapped_cpu_seconds": threads * 4, "load_average": load}
+    if used is not None and used < least and load is not None and load >= threads / 2:
+        facts["note"] = (f"the machine was busy (load average {load:.1f} on {threads} threads before the check): run the "
+                         "self-test again when it is quiet")
+    return used is not None and least <= used <= allowed * 1.25 + 0.5, facts
+
+
+def cmd_selftest(a) -> int:
+    """Check this machine's layer for real, with small jobs in a temporary state folder: a job past its memory cap is
+    stopped with 137; busy threads get about half the machine; a job outlives its killed launcher and keeps its slot;
+    a short run that ignores the polite stop is ended after the grace; status reads the machine. Prints a report
+    (JSON), saved with --report; exit 0 when every check passes. For a real Windows or macOS machine, or a runner."""
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="turnstile-selftest-"))
+    base = {"normal_slots": 1, "short_slots": 1, "short_max_minutes": 15, "poll_seconds": 0.2, "memory_margin_mib": 0,
+            "memory_groups": True, "job_ram_gib": 0.5, "worker_ram_gib": 0.5, "ram_cap_max_gib": 44,
+            "ram_reserve_gib": 0, "swap_cap_gib": 0.25, "stop_grace_seconds": 2, "windows": []}
+    (root / "registry.json").write_text('{"projects": []}', encoding="utf-8")
+
+    def env(name: str, **changes) -> dict:
+        (root / f"{name}.json").write_text(json.dumps({**base, **changes}), encoding="utf-8")
+        return {**os.environ, "TURNSTILE_STATE": str(root / "state"), "TURNSTILE_CONFIG": str(root / f"{name}.json"),
+                "TURNSTILE_REGISTRY": str(root / "registry.json")}
+
+    me, py, threads = [sys.executable, str(Path(__file__).resolve())], sys.executable, machine_threads() or 1
+    report = {"system": SYSTEM, "layer": LAYER, "platform": sys.platform, "python": sys.version.split()[0],
+              "threads": machine_threads(), "available_gib": available_gib(), "checks": []}
+
+    def check(name: str, ok: bool, **facts) -> None:
+        report["checks"].append({"check": name, "pass": bool(ok), **facts})
+
+    def run(args: list[str], environment: dict, timeout: float = 240):
+        started = time.monotonic()
+        try:
+            r = subprocess.run(me + args, env=environment, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            return None, "", f"timed out after {error.timeout} s", round(time.monotonic() - started, 1)
+        return r.returncode, r.stdout, r.stderr[-600:], round(time.monotonic() - started, 1)
+
+    grow = ("import time\nheld = []\nfor _ in range(48):\n    held.append(bytearray(16 << 20))\n    time.sleep(0.02)\n"
+            "time.sleep(20)\n")
+    code, _out, err, seconds = run(["cap", "--ram", "0.25", "--max", "2", "--owner", "selftest", "--", py, "-c", grow],
+                                   env("memory"))
+    check("a job past its 0.25 GiB memory cap is stopped with 137", code == 137, exit=code, seconds=seconds, stderr=err)
+
+    spin = "import time\nend = time.time() + 4\nwhile time.time() < end:\n    pass\nprint(time.process_time())\n"
+    burn = (f"import subprocess, sys\nps = [subprocess.Popen([sys.executable, '-c', {spin!r}], stdout=subprocess.PIPE, "
+            f"text=True) for _ in range({threads})]\nprint(sum(float(p.communicate()[0]) for p in ps))\n")
+    load = load_average()  # before the check
+    code, out, err, seconds = run(["cap", "--max", "2", "--owner", "selftest", "--", py, "-c", burn], env("cpu"))
+    try:
+        used = float(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        used = None
+    passed, facts = share_check(used, threads, load)
+    check("every thread busy for 4 s gets about half the machine, no more and not far less", code == 0 and passed,
+          exit=code, seconds=seconds, stderr=err, **facts)
+
+    first_done, second_done = root / "first.done", root / "second.done"
+    slots = env("slots")
+    first = subprocess.Popen(me + ["worker", "--kind", "normal", "--max", "2", "--owner", "selftest", "--", py, "-c",
+                                   f"import time, pathlib\ntime.sleep(8)\npathlib.Path({str(first_done)!r}).write_text('done')\n"],
+                             env=slots, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until = time.monotonic() + 60
+    while not (root / "state" / "slots" / "normal-0.json").exists() and time.monotonic() < until:
+        time.sleep(0.1)
+    time.sleep(1)
+    first.kill()
+    first.wait()
+    code, _out, err, seconds = run(["worker", "--kind", "normal", "--max", "2", "--owner", "selftest", "--", py, "-c",
+                                    f"import pathlib\npathlib.Path({str(second_done)!r}).write_text('done')\n"], slots)
+    kept = first_done.exists() and second_done.exists() and second_done.stat().st_mtime >= first_done.stat().st_mtime
+    check("a job outlives its killed launcher and keeps its slot until it ends", kept and code == 0, exit=code,
+          first_finished=first_done.exists(), second_waited=kept, seconds=seconds, stderr=err)
+
+    stubborn = ("import signal, time\nfor name in ('SIGTERM', 'SIGBREAK', 'SIGINT'):\n    if hasattr(signal, name):\n"
+                "        signal.signal(getattr(signal, name), signal.SIG_IGN)\ntime.sleep(60)\n")
+    code, _out, err, seconds = run(["worker", "--kind", "short", "--max", "0.02", "--owner", "selftest", "--", py, "-c",
+                                    stubborn], env("stop", normal_slots=0, stop_grace_seconds=1))
+    check("a short run that ignores the polite stop is ended after the grace, with 137", code == 137, exit=code,
+          seconds=seconds, stderr=err)
+
+    code, out, err, _seconds = run(["status"], env("status"))
+    check("status runs and reads the available RAM", code == 0 and "RAM: cannot be read" not in out, exit=code,
+          stdout=out[-800:], stderr=err)
+
+    report["passed"] = sum(c["pass"] for c in report["checks"])
+    report["of"] = len(report["checks"])
+    text = json.dumps(report, indent=1, ensure_ascii=False)
+    print(text)
+    if a.report:
+        Path(a.report).write_text(text + "\n", encoding="utf-8")
+    shutil.rmtree(root, ignore_errors=True)
+    return 0 if report["passed"] == report["of"] else 1
+
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="turnstile.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{status,hold,release,run,cap,worker,selftest}")
     sub.add_parser("status")
     h = sub.add_parser("hold")
     h.add_argument("--note", default="")
@@ -954,24 +2489,35 @@ def main(argv=None) -> int:
     c = sub.add_parser("cap")
     w = sub.add_parser("worker")
     w.add_argument("--kind", choices=["normal", "short"], required=True)
+    sub.add_parser("selftest").add_argument("--report", help="also save the report (JSON) here")
+    j = sub.add_parser("_job")  # the internal step on Windows and macOS
+    j.add_argument("--spec", required=True)
+    j.add_argument("command", nargs=argparse.REMAINDER)
     for p in (r, c, w):
         p.add_argument("--ram", type=float, help="the job's RAM cap, GiB (default from the settings)")
         p.add_argument("--max", type=float, required=True, help="declared maximum run time, minutes")
         p.add_argument("--owner", required=True)
         p.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
+    if a.cmd == "_job" and a.command[:1] == ["--"]:
+        a.command = a.command[1:]
     if a.cmd in ("run", "cap", "worker"):
         if a.command[:1] == ["--"]:
             a.command = a.command[1:]
         if not a.command:
             ap.error("give the command after --")
-        if a.max <= 0 or (a.cmd == "run" and a.mem < 0):
-            ap.error("--max must be positive and --mem not negative")
-        if shutil.which(a.command[0]) is None:
+        top = threading.TIMEOUT_MAX / 60  # minutes: the longest wait the overrun timer (threading.Timer) can make here
+        if not 0 < a.max <= top:  # false for NaN too; a longer maximum would fail later, in the timer or a date
+            ap.error(f"--max must be a number of minutes above 0 and at most {top}, the longest the overrun timer "
+                     "can wait on this system")  # the bound as compared: Python's own text for the float
+        if a.cmd == "run" and not is_number(a.mem, whole=True):  # what a ticket holds (tickets)
+            ap.error("--mem must be a whole number of MiB, 0 or more, within a float's range")
+        if shutil.which(a.command[0]) is None and not (SYSTEM == "windows" and windows_finds(a.command[0])):
             print(f"turnstile: refused: the command {a.command[0]!r} cannot be found or run; check its name and PATH",
                   file=sys.stderr)
             return 2
-    return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker}[a.cmd](a)
+    return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker,
+            "selftest": cmd_selftest, "_job": cmd_job}[a.cmd](a)
 
 
 if __name__ == "__main__":

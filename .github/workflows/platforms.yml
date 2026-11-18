@@ -1,0 +1,38 @@
+# Runs the platform tests and the self-test on Windows and macOS runners. The self-test runs also when the tests fail,
+# and its report (JSON) is kept as an artifact of each run, so the results can be read without the runner's log. The
+# actions are pinned by commit, with the tag each commit was resolved from in a comment.
+name: platforms
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Platform tests
+        run: python -m unittest -v tests.test_platforms
+      - name: Self-test
+        if: ${{ !cancelled() }}
+        run: python turnstile.py selftest --report selftest-${{ matrix.os }}-${{ matrix.python }}.json
+      - name: Keep the self-test's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: selftest-${{ matrix.os }}-${{ matrix.python }}
+          path: selftest-*.json
+          if-no-files-found: warn

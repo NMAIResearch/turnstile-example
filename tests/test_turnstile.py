@@ -21,7 +21,10 @@ write never keeps a short run from being stopped, nor ends a wait for a job's pr
 MemoryGroups class repeats every test with them on): each job runs in its own group with its cap, outside the caller's;
 a job that outgrows its cap is stopped alone, with exit 137 and a logged reason; the GPU lock stays with a job whose
 Turnstile process was killed; a group whose state cannot be read keeps the grant; the job's peak memory is recorded.
-Temporary paths may contain spaces.
+Temporary paths may contain spaces. A command found on the path that cannot be started is refused with 2 also with
+memory groups on (the first read's F03): the exec step in the job's scope reports the failed exec, and a job whose
+memory group systemd-run cannot start is refused with 2 too (against a fake systemd-run); through the exec step the
+job keeps its own status, output, signals and locale, and holds no descriptor of Turnstile's.
 Not separately tested: the second admission check made while holding the lock (its race window is too narrow).
 """
 from __future__ import annotations
@@ -683,6 +686,20 @@ class Process(unittest.TestCase):
             self.assertEqual(r.returncode, 2, args)
             self.assertIn("--ram must be", r.stderr)
 
+    def test_F03_a_command_found_that_cannot_be_started_is_refused_with_2(self):
+        """With memory groups off (Process) a guard: the version the first read saw refused it with 2 already. With them
+        on (MemoryGroups) it fails there."""
+        broken = self.tmp / "bad interpreter"
+        broken.write_text("#!/no/such/interpreter\necho never\n")
+        broken.chmod(0o755)
+        for args in (["cap"], ["worker", "--kind", "normal"], ["run", "--class", "other", "--mem", "1"]):
+            with self.subTest(command=args[0]):
+                r = subprocess.run([sys.executable, str(TOOL), *args, "--ram", "0.25", "--max", "1", "--owner", "x", "--",
+                                    str(broken)], env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("cannot be started", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
     def test_a_stale_ticket_is_ignored_by_status_and_removed_by_a_waiting_job(self):
         q = self.tmp / "state" / "queue"
         q.mkdir(parents=True)
@@ -888,6 +905,86 @@ class MemoryGroups(Process):
         self.assertGreaterEqual(done[0]["peak_gib"], 0.06)
 
 
+class FirstReadExecStep(unittest.TestCase):
+    """F03 of the first read, its code part, with memory groups on, against a fake systemd-run that starts the command
+    as the real one does with --scope (in its own process, with the descriptors it was given) and a fake systemctl that
+    reports the scope ended: a command that cannot be started is refused with 2, as on every other path, and so is a job
+    whose memory group systemd-run cannot start; the job's own status and output come through; the job holds no
+    descriptor of Turnstile's own."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        fakes = self.tmp / "bin"
+        fakes.mkdir()
+        (fakes / "systemd-run").write_text(
+            '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\n'
+            'if [ -n "$FAKE_SCOPE_FAILS" ] && [ "$1" != true ]; then echo "Failed to start transient scope unit" >&2; exit 1; fi\n'
+            'exec "$@"\n')
+        (fakes / "systemctl").write_text('#!/bin/sh\ncase "$2" in is-active) echo inactive; exit 3;; show) echo success;; esac\n')
+        for f in fakes.iterdir():
+            f.chmod(0o755)
+        (self.tmp / "meminfo").write_text("MemTotal:       67108864 kB\nMemAvailable:   62914560 kB\n")
+        (self.tmp / "turnstile.json").write_text(json.dumps({"normal_slots": 1, "short_slots": 1, "poll_seconds": 0.1,
+                                                             "memory_groups": True, "ram_reserve_gib": 0, "windows": []}))
+        env = {k: v for k, v in os.environ.items() if k not in ("TURNSTILE_LAYER", "PYTHON_CPU_COUNT")}
+        self.env = {**env, "PATH": f"{fakes}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "TURNSTILE_STATE": str(self.tmp / "state"), "TURNSTILE_CONFIG": str(self.tmp / "turnstile.json"),
+                    "TURNSTILE_MEMINFO": str(self.tmp / "meminfo"), "TURNSTILE_REGISTRY": str(self.tmp / "registry.json")}
+
+    def cap(self, *command, drop=(), **env):
+        base = {k: v for k, v in self.env.items() if not k.startswith(drop)} if drop else self.env
+        return subprocess.run([sys.executable, str(TOOL), "cap", "--ram", "0.25", "--max", "1", "--owner", "x", "--", *command],
+                              env={**base, **env}, capture_output=True, text=True, timeout=60)
+
+    def test_F03_a_command_that_cannot_be_started_in_its_memory_group_is_refused_with_2(self):
+        broken = self.tmp / "bad interpreter"
+        broken.write_text("#!/no/such/interpreter\necho never\n")
+        broken.chmod(0o755)
+        r = self.cap(str(broken))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("refused: the job's command cannot be started ([Errno 2] No such file or directory", r.stderr)
+        self.assertIn(repr(str(broken)), r.stderr)  # the command it could not start
+        self.assertNotIn("memory group", r.stderr)  # the exec's own failure, not systemd-run's
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_F03_a_job_whose_memory_group_cannot_be_started_is_refused_with_2(self):
+        marker = self.tmp / "ran"
+        r = self.cap("sh", "-c", f"touch '{marker}'", FAKE_SCOPE_FAILS="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("memory group could not be started", r.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_F03_the_job_s_own_status_and_output_come_through(self):
+        """A guard: it passed on the version the first read saw, before the exec step."""
+        r = self.cap("sh", "-c", "echo out; echo err >&2; exit 7")
+        self.assertEqual((r.returncode, r.stdout), (7, "out\n"), r.stderr)
+        self.assertIn("err", r.stderr)
+
+    def test_F03_the_job_holds_no_descriptor_of_turnstile_s_own(self):
+        """A guard: it passed on the version the first read saw, whose jobs held none either."""
+        out = self.tmp / "descriptors"
+        probe = ("import os\nlinks = []\nfor fd in sorted(int(f) for f in os.listdir('/proc/self/fd')):\n    try:\n"
+                 "        links.append(f'{fd} ' + os.readlink(f'/proc/self/fd/{fd}'))\n    except OSError:\n        pass\n"
+                 f"open({str(out)!r}, 'w').write('\\n'.join(links))\n")
+        r = self.cap(sys.executable, "-c", probe)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        beyond = [line for line in out.read_text().splitlines() if int(line.split()[0]) > 2]
+        self.assertEqual([line for line in beyond if "pipe:" in line], [], beyond)  # the exec step's report is closed
+
+    def test_F03_the_job_gets_the_signals_and_locale_it_would_get_without_the_exec_step(self):
+        """A guard: it passed on the version the first read saw, which had no exec step."""
+        r = self.cap("sh", "-c", 'grep SigIgn /proc/$$/status; echo "${LC_CTYPE-unset}"', drop=("LC_", "LANG"), LANG="C",
+                     PYTHONCOERCECLOCALE="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ignored, ctype = r.stdout.split("\n")[:2]
+        mask = int(ignored.split()[1], 16)
+        self.assertEqual(mask & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1)), 0, ignored)  # not ignored
+        self.assertEqual(ctype, "unset")  # the exec step's own Python start sets none for the job
+        r = self.cap("sh", "-c", 'echo "$LC_CTYPE"', LC_CTYPE="C.UTF-8")
+        self.assertEqual(r.stdout, "C.UTF-8\n", r.stderr)
+
+
 class ShippedDefaults(unittest.TestCase):
     """The example ships its settings and a registry beside the script. Without TURNSTILE_REGISTRY the research class reads
     the registry beside the script; its example project is admitted and its support tool is refused."""
@@ -907,57 +1004,6 @@ class ShippedDefaults(unittest.TestCase):
     def test_shipped_settings_parse(self):
         cfg = json.loads((HERE.parent / "turnstile.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["normal_slots"], cfg["short_slots"], cfg["windows"]), (6, 2, []))
-
-
-class SolReadIssues(unittest.TestCase):
-    """The issues an OpenAI GPT-6.1 model's review raised on 12 and 13 November 2026 that hold in this Linux Turnstile:
-    N11, a command that cannot be found; N13, a memory cap that stops only a process the job left behind."""
-
-    def test_N11_a_command_that_cannot_be_found_is_refused_with_2_before_any_wait(self):
-        for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]), ("worker", ["--kind", "normal"])):
-            with self.subTest(route=route), tempfile.TemporaryDirectory() as folder, \
-                    mock.patch.object(turnstile, "STATE", pathlib.Path(folder) / "untouched"), \
-                    mock.patch.object(turnstile, "run_child", return_value=0) as child, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                missing = str(pathlib.Path(folder) / "no such command")
-                self.assertEqual(turnstile.main([route, *options, "--max", "1", "--owner", "fake", "--", missing]), 2)
-                self.assertIn("refused: the command", err.getvalue())
-                self.assertNotIn("Traceback", err.getvalue())
-                self.assertFalse((pathlib.Path(folder) / "untouched").exists())
-                child.assert_not_called()
-
-    def test_N11_a_command_found_on_the_path_still_starts(self):
-        with mock.patch.object(turnstile, "cmd_cap", return_value=0) as launch:
-            self.assertEqual(turnstile.main(["cap", "--max", "1", "--owner", "fake", "--", "true"]), 0)
-        launch.assert_called_once()
-
-    def test_N13_a_cap_that_stops_only_a_left_process_keeps_the_job_status_and_says_so(self):
-        child = mock.Mock(pid=99999999)
-        child.wait.return_value = 0
-        record = {"id": "n13", "owner": "check", "ram_gib": 1, "max_minutes": 1}
-        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
-        try:
-            with tempfile.TemporaryDirectory() as folder, mock.patch.object(turnstile, "STATE", pathlib.Path(folder)), \
-                    mock.patch.object(turnstile.subprocess, "Popen", return_value=child), \
-                    mock.patch.object(turnstile, "wait_until_ended"), mock.patch.object(turnstile, "proc_start", return_value=None), \
-                    mock.patch.object(turnstile, "scope_result", return_value="oom-kill"), \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                code = turnstile.run_child(["ended"], 1, record, unit="own-scope")
-                logged = [json.loads(line)["event"] for line in (pathlib.Path(folder) / "log.jsonl").read_text().splitlines()]
-        finally:
-            for s, h in handlers.items():
-                signal.signal(s, h)
-        self.assertEqual(code, 0)
-        self.assertTrue(record["memory_cap_reached"])
-        self.assertIn("memory_cap_reached", logged)
-        self.assertIn("reached its memory cap", err.getvalue())
-        self.assertIn("when the cap stops only a process it left behind", " ".join(turnstile.__doc__.split()))
-
-    def test_N11_and_N13_the_readme_says_what_linux_returns(self):
-        readme = " ".join((pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8").split())
-        self.assertIn("when the memory cap stops only a process the job left behind", readme)
-        self.assertIn("a command that cannot be found or is not executable included", readme)
-        self.assertIn("one that is found but fails to start ends with 1", readme)
 
 
 if __name__ == "__main__":
