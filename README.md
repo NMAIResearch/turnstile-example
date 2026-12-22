@@ -67,29 +67,33 @@ code on every system.
 | GPU memory | `nvidia-smi` | `nvidia-smi` | none: a GPU job's `--mem` counts towards its RAM |
 | Overrun notice | `notify-send` | a log line | `osascript` |
 | State | `~/.local/state/turnstile` | `%LOCALAPPDATA%\turnstile` | `~/.local/state/turnstile` |
-| **State of testing** | implemented and live-tested | **tested on GitHub's runners only** | **tested on GitHub's runners only** |
+| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last on 18 November 2026, the version before this one (below) | **tested on GitHub's runners only**, last on 18 November 2026, the version before this one (below) |
 
 "Tested on GitHub's runners only": `tests/test_platforms.py` and the self-test passed on GitHub's hosted runners on
 12 November 2026, under Python 3.12.10 and 3.14.10: Windows on Microsoft Windows Server 2025 (10.0.26100) with 2
 threads, and macOS 26.7.2 on Apple silicon with 5 threads. That was the version before the fixes of the review below.
 The fixes passed the same tests and the self-test on GitHub's hosted Windows and macOS runners on 13 November 2026,
-under Python 3.12 and 3.14. This version has changed since in its wording and in its code (for the faults the reads
-of 16, 17 and 18 November found, below) and has not run there since. The review's fixes to the Windows layer (the
-`SolRead` classes) are tested against a fake `kernel32`, and its fixes to the side of Turnstile that starts the internal
-step on the macOS layer only, against a fake step. Of the later changes' Windows tests, the third and fourth
-reads' (`ThirdReadWindows`, `FourthReadWindows`) and the first read's test of the thread count use the fake `kernel32`;
-the first read's others (in `FirstReadSupervisorStart` and `FirstReadLow`) and the third read's tests of the search for
-a program (`ThirdReadSearch`) use mocks and folders of their own. The native Windows tests that ran
-there cover the lock, a process's liveness and start time, the free memory and the memory-group check
-(`groups_problem`); the native test of the thread count was added since and has not run on Windows.
-Neither layer has yet been used day to day on a workstation.
-`turnstile.py selftest` checks a machine's caps for real (a job past its memory cap, every thread busy, a launcher
-killed, a run that ignores the polite stop) and prints a report; `.github/workflows/platforms.yml` runs the tests and
-the self-test on Windows and macOS runners. Every system also runs the tests against fakes (the Windows layer against a
-fake `kernel32`, the macOS layer's readers against a fake `libSystem` and its internal step against a fake
-session), and Linux runs the macOS layer itself, with
-`/proc` readers in place of `libproc` (`TURNSTILE_LAYER=session`). Those readers place a process whose `/proc` entry is
-hidden by asking `getsid`, which cannot tell a zombie, so such a process is listed until its parent reaps it.
+under Python 3.12 and 3.14. The code changed since, for the faults the reads of 16, 17 and 18 November found (below),
+and the version before this one ran there on 18 November 2026. On Windows, under Python 3.12 and 3.14, 123 of its 196
+platform tests passed, 71 were skipped and the self-test passed, but two tests of the first read's F07 failed, each with
+an error in its cleanup, as their class borrowed the test parts of the macOS layer without that layer's skip on Windows.
+On macOS, under Python 3.12, 179 of the 196 passed, 17 were skipped and the self-test passed; under Python 3.14 no
+runner took the job. This version adds the skip, and a test that fails when a class takes another class's test parts
+without that class's skips, in the ways the test reads (see Tests); it has not run there yet. The review's fixes to the
+Windows layer (the `SolRead` classes) are tested against a fake `kernel32`, and its fixes to the side of Turnstile that
+starts the internal step on the macOS layer only, against a fake step. Of the later changes' Windows tests, the third
+and fourth reads' (`ThirdReadWindows`, `FourthReadWindows`) and the first read's test of the thread count use the fake
+`kernel32`; the first read's others (in `FirstReadSupervisorStart` and `FirstReadLow`) and the third read's tests of the
+search for a program (`ThirdReadSearch`) use mocks and folders of their own. The native Windows tests that ran there
+cover the lock, a process's liveness and start time, the free memory and the memory-group check (`groups_problem`); the
+native test of the thread count, added since, passed there on 18 November. Neither layer has yet been used day to day on
+a workstation. `turnstile.py selftest` checks a machine's caps for real (a job past its memory cap, every thread busy, a
+launcher killed, a run that ignores the polite stop) and prints a report; `.github/workflows/platforms.yml` runs the
+tests and the self-test on Windows and macOS runners. Every system also runs the tests against fakes (the Windows layer
+against a fake `kernel32`, the macOS layer's readers against a fake `libSystem` and its internal step against a fake
+session), and Linux runs the macOS layer itself, with `/proc` readers in place of `libproc` (`TURNSTILE_LAYER=session`).
+Those readers place a process whose `/proc` entry is hidden by asking `getsid`, which cannot tell a zombie, so such a
+process is listed until its parent reaps it.
 
 What cannot be equal:
 
@@ -270,20 +274,37 @@ python3 -m unittest discover -s tests
 test deliberately triggers the out-of-memory killer on a capped job and runs only when `TURNSTILE_LIVE_OOM_TEST=1` is
 set.
 
-`tests/test_platforms.py` (every system): the processor limit on Linux; the Windows layer against a fake `kernel32`;
-the macOS readers against a fake `libSystem`; the macOS layer for real (on Linux with `/proc` readers); a test for each
-issue the November 2026 review found (the `SolRead` classes); the tests for the faults the reads of 16, 17 and 18
-November 2026 found in the code (the `FirstRead`, `SecondRead`, `ThirdRead`, `FourthRead`, `FifthRead` and
-`SixthRead` classes,
-but for three of the first read's: the
+`tests/test_platforms.py` (every system): the code's portability (the `Static` class: no Linux-only name outside the
+Linux layer, no machine-sized Windows types, the module imported as Windows and as macOS, a layer the system cannot run
+refused); the structures' sizes and offsets, from Microsoft's and Apple's headers (the `Layouts` class); the processor
+limit on Linux; the Windows layer against a fake `kernel32`; the macOS readers against a fake `libSystem`; the macOS
+layer for real (on Linux with `/proc` readers); a test for each issue the November 2026 review found (the `SolRead`
+classes); the tests for the faults the reads of 16, 17 and 18 November 2026 found in the code (the `FirstRead`,
+`SecondRead`, `ThirdRead`, `FourthRead`, `FifthRead` and `SixthRead` classes, but for three of the first read's: the
 tests of its F03 are in `tests/test_turnstile.py`, its F07 (1) strengthened the `SolReadSessionLayer` test of N3, and
-its F07 (2), the self-test's processor check, is tested in `ThirdReadSelftest`); and, on Windows and macOS themselves,
-their real readers. On Windows and macOS run it alone, as the Linux tests need Linux:
+its F07 (2), the self-test's processor check, is tested in `ThirdReadSelftest`); a test for the fault the run on
+GitHub's Windows runners of 18 November 2026 found in the tests (the `PlatformRunGuards` class, whose reach is given
+below); and, on Windows and macOS themselves, their real readers. On Windows and macOS run it alone, as the Linux tests
+need Linux:
 
 ```text
 python3 -m unittest -v tests.test_platforms
 python3 turnstile.py selftest --report selftest.json
 ```
+
+`PlatformRunGuards` fails when a class takes another class's test parts without that class's skips, as far as it reads
+them. It reads `tests/test_platforms.py` alone: in a class's body, a plain assignment whose value takes, anywhere in it,
+an attribute of another class of the file by that class's name (as `setUp = SessionLayer.setUp`), any attribute counting
+as a part taken; and on both classes, their `skipIf` and `skipUnless` decorators written as a call of an attribute with
+the condition first (as `unittest.skipIf(condition, ...)`), each compared by its name and its condition as Python reads
+it. It does not read parts taken inside a method, by inheritance, by an annotated assignment, under an `if` or a `try`,
+or through an alias, an instance or `getattr`; skips whose condition is given by keyword, through a name imported from
+`unittest`, as `unittest.skip` or by `skipTest`, skips on a class's test methods, and skips a class has from its base;
+classes nested in another or defined under an `if` or a `try`, and of two classes of one name all but the last; or
+`tests/test_turnstile.py`. Where a class whose parts it takes has a skip it reads, it fails the taker whose skip says
+the same in other words or stands where it does not read: as `skipUnless(not WINDOWS)`, with its condition by keyword,
+on each test method or in a base class. It also fails if its search no longer finds `FirstReadRecovery`, the class that
+failed on Windows, so that a search that finds nothing cannot pass.
 
 ## Review status
 
@@ -309,12 +330,33 @@ version after that changed the code for that gap and one more of its kind, a nam
 `SixthRead` test classes), and its wording there, and the same model read it independently on the same day. That seventh
 read found the code changes as described, and the wording short in two places: a note in `OPEN_FINDINGS.md` that counted
 three passing tests without naming them, and the sentence here that said each finding of the six reads was in
-`OPEN_FINDINGS.md`, which holds only those still open. This version changes only wording: those two places, the other
-notes that did not name their passing tests, and the account of the reads here and in `OPEN_FINDINGS.md`; it has not
-been read again. `OPEN_FINDINGS.md` holds each finding of the seven reads that is still open, in its reader's words with
-the kind and the rating its reader gave it, and the gap the fifth read found among the limits of its read, which it did
-not rate; with each, what this version changes for it. A finding leaves it once a read of this code finds its change as
-described, as the sixth read's gap has; each one still there stays open until such a read has checked it.
+`OPEN_FINDINGS.md`, which holds only those still open. The version after that read changed only wording: those two
+places, the other notes that did not name their passing tests, and the account of the reads here and in
+`OPEN_FINDINGS.md`. This version keeps `turnstile.py` as the seventh read saw it and adds the skip and the test
+described above, after the run on GitHub's runners of 18 November 2026, the tests' first there since 13 November. The
+same model read that change independently on the same day. That eighth read found the skip and the test as described; it
+found the test reading fewer ways of taking another class's parts, and of writing or placing a skip, than these words
+then said, among them parts taken inside a method, as some of the tests already take them, and failing some classes
+whose skips are right or when `FirstReadRecovery` takes its parts another way, the run of 18 November called the tests'
+first, and the table's row on testing giving that run's date without saying whose run it was; and, in code older than
+the change, a message that names the system and not the layer asked for when `TURNSTILE_LAYER` names a layer the system
+cannot run. After that read, this version changes those words, here, in `OPEN_FINDINGS.md` and in the test file's
+docstrings, and no line of code. On 19 November 2026 the same model read those words, the test's code and the answers
+given to that read's F02 and F03, in a reply of its own, and agreed with those answers in part. It found two things
+more: that this account of the eighth read said less than that read had found; and that a check kept outside this
+repository, on which the note on F02 in `OPEN_FINDINGS.md` rests, counts skips of another form by their spelling, not as
+the test reads them, though a later check finds the note's account of the two test files true. After that reply, the
+words here, in `OPEN_FINDINGS.md` and in the test's docstring say more of what the test reads and fails, and of what the
+eighth read found; no line of code changes, and the test's wider reading waits for a change of code. On 20 November 2026
+an OpenAI GPT-6.2 model, GPT-6.2 Astra, read these words and the test's code independently, and then, with both sides'
+words, the four points of that reply that the answers to it held only in part: it found those four as the reply states
+them, the note on F03 in `OPEN_FINDINGS.md` true, and the other words it read true in part. The version after that read
+changes its words where it found them short; those words have had no independent read. `OPEN_FINDINGS.md` holds each
+finding of the eight reads it lists that is still open, in its reader's words with the kind and the rating its reader
+gave it, and the gap the fifth read found among the limits of its read, which it did not rate; with each, what this
+version changes for it. The reply of 19 November and the read of 20 November are not among those eight. A finding leaves
+it once a read of this code finds its change as described, as the sixth read's gap did on the seventh read; each one
+still there stays open until such a read has checked it.
 
 ## AI assistance
 

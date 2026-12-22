@@ -20,8 +20,11 @@ macOS; the self-test (turnstile.py selftest) checks the caps there for real. The
 of the 13 issues of the November 2026 review (N1 to N13) and for the four of its mutants the tests above let survive
 (M05, M06, M09 and M11); each fails on the version that review read. The FirstRead, SecondRead, ThirdRead, FourthRead,
 FifthRead and SixthRead classes hold the tests for the faults the reads of 16, 17 and 18 November 2026 found, and for
-the gap the sixth read found in a note (each class names its read and faults). Most fail on the version their read saw; each one that passed there (it guards what that version
-already did, or closes a gap in its tests) says so in its docstring, and so does each one that errors there, with why.
+the gap the sixth read found in a note (each class names its read and faults). Most fail on the version their read saw;
+each one that passed there (it guards what that version already did, or closes a gap in its tests) says so in its
+docstring or in its class's, and so does each one that errors there, with why. The PlatformRunGuards class holds the
+test for the fault that the run on GitHub's Windows runners of 18 November 2026 found in these tests: a class that took
+another class's test parts without its skips.
 """
 from __future__ import annotations
 
@@ -1752,6 +1755,7 @@ class FirstReadSessionIdentity(unittest.TestCase):
         self.assertIn("cannot be written", json.loads((self.tmp / "result.json").read_text())["refused"])
 
 
+@unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts, borrowed from SessionLayer")
 class FirstReadRecovery(unittest.TestCase):
     """F07 (4) of the first read: the GPU queue (run) and cap continue a job left stopped, as worker does (test_N2).
     These close a gap in the tests: they passed on the version the first read saw, which already did this."""
@@ -3392,6 +3396,40 @@ class SixthReadWording(unittest.TestCase):
                       self.readme)
         self.assertIn("A capped job holds no grant; `status` lists one whose record names such a group or job object "
                       "among the capped jobs, as one that still runs.", self.readme)
+
+
+class PlatformRunGuards(unittest.TestCase):
+    """The run of these tests on GitHub's Windows runners on 18 November 2026, their first there since 13 November: a
+    class that borrows another's test parts (its setUp, tool or step) must carry that class's skips too, or skip its
+    tests another way, or they run where the parts do not apply. Fails on the thirteenth tree, where FirstReadRecovery
+    borrowed SessionLayer's parts without its skip on Windows, so its two tests failed there on signal.SIGKILL and on a
+    step the none layer refuses. It reads this file alone: a plain assignment in a class's body that takes an attribute
+    of another class by that class's name, and the skipIf and skipUnless decorators of both classes written as a call of
+    an attribute with the condition first, each compared by its name and its condition as Python reads it. Parts taken
+    in other ways, inside a method among them, and skips written or placed in other ways it does not read, and it fails
+    if its search no longer finds FirstReadRecovery; the README's Tests section lists them."""
+
+    def test_a_class_that_borrows_another_s_parts_carries_its_skips(self):
+        tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
+        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+        def skips(node):
+            return {(d.func.attr, ast.unparse(d.args[0])) for d in node.decorator_list
+                    if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+                    and d.func.attr in ("skipIf", "skipUnless") and d.args}
+
+        borrowers, lacking = set(), []
+        for name, node in classes.items():
+            sources = {part.value.id for item in node.body if isinstance(item, ast.Assign) for part in ast.walk(item.value)
+                       if isinstance(part, ast.Attribute) and isinstance(part.value, ast.Name)
+                       and part.value.id in classes and part.value.id != name}
+            for source in sorted(sources):
+                borrowers.add(name)
+                missing = sorted(skips(classes[source]) - skips(node))
+                if missing:
+                    lacking.append(f"{name} borrows from {source} without {missing}")
+        self.assertIn("FirstReadRecovery", borrowers)  # the search finds the class that failed on Windows
+        self.assertEqual(lacking, [])
 
 
 if __name__ == "__main__":

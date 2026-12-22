@@ -1,13 +1,20 @@
 # Open findings
 
-What seven independent reads of earlier versions found in them that is still open: each finding in its reader's words,
+What eight independent reads of earlier versions found in them that is still open: each finding in its reader's words,
 with the kind and the rating that reader gave it, and the gap the fifth read found among the limits of its read, which
 it did not rate. The note after each says what the later versions change for it and which tests show it. Most of those
 tests fail on the version their read saw; each one that passed there says so in its docstring or in its class's, and the
 note to its finding names it (the `FourthReadCoverage` and `FifthReadCoverage` tests, for lines that no mutant changed,
-belong to no finding). The seventh read checked the code of the version before this one, which this version keeps,
-changing only wording; it has not been read again. A finding leaves this list once a read of this code finds its change
-as described: the sixth read's gap has left it so. Every finding still here stays open until such a read has checked it.
+belong to no finding). The seventh read checked the code of the version two before this one. The version after that read
+changed only wording. This version keeps `turnstile.py` as that read saw it and adds a skip and a test to
+`tests/test_platforms.py`, after the run on GitHub's runners of 18 November 2026, the tests' first there since 13
+November (the README describes both). The eighth read checked that change. On 19 November 2026 the same model read the
+words then written on that read's findings, the test's code and the answers given to its F02 and F03, in a reply of its
+own, and agreed with those answers in part; the README gives the two things more it found. After that reply, the notes
+to F02 and F03 below, the README and the test's docstring say more; no line of code changes. On 20 November 2026 an
+OpenAI model read those words and the test's code; the README gives what it found, and the words changed after it have
+had no independent read. A finding leaves this list once a read of this code finds its change as described, as the sixth
+read's gap did on the seventh read. Every finding still here stays open until such a read has checked it.
 
 - **The first read:** a Google Gemini 4 Hydrogen model, 16 November 2026, of the code of the version that added the
   Windows and macOS layers, before the changes to its wording and code since.
@@ -22,6 +29,8 @@ as described: the sixth read's gap has left it so. Every finding still here stay
   the code for the fifth read's findings.
 - **The seventh read:** the same model, in a run of its own, on the same day, of the version after that, which
   changed the code for the gap the sixth read found.
+- **The eighth read:** the same model, in a run of its own, on the same day, of the change that added a skip and a test
+  to `tests/test_platforms.py` after the run on GitHub's runners, and of its words on them.
 
 Line numbers are those of the files as each read saw them; they have since moved. Words in square brackets replace the
 names of files, folders, copies and records that only the review used.
@@ -345,8 +354,9 @@ saw under Python 3.14 and later.
 > user-stopped process (SIGSTOP) in that reused session would be resumed by SIGCONT.
 
 Note: (1) The first read's line at the top now says which version it read. (2) and (3) The README says which tests use
-the fake `kernel32`, and that the native test of the thread count has not run on Windows. (4) The README's Limits say
-that such a session's processes are continued, also one its owner had stopped on purpose.
+the fake `kernel32`, and that the native test of the thread count, added after the runs of 13 November, passed on
+GitHub's Windows runners on 18 November. (4) The README's Limits say that such a session's processes are continued, also
+one its owner had stopped on purpose.
 
 ### F10: broken, rated medium
 
@@ -536,3 +546,85 @@ Note: The README now says what this file holds: each finding of the seven reads 
 words with the kind and the rating its reader gave it, and the gap the fifth read found among the limits of its read,
 which it did not rate. The sixth read's gap, which the sentence also named, has left this list (above). Wording only: no
 test checks this sentence.
+
+## The eighth read
+
+It found the skip and the test of the change it read as described, and five findings of its own, numbered F01 again:
+four in the change, and F05 in code older than it. Line numbers are those of the files as it saw them. Where its notes
+found the README's list of the platform tests short of two classes, and the opening docstring of
+`tests/test_platforms.py` short of the test's own class, they now name them.
+
+### F01: wrong, rated high
+
+> The change writes 'after the tests' first run on GitHub's runners' in README.md (line 321) and OPEN_FINDINGS.md
+> (line 10), and 'The first run of these tests on GitHub's Windows runners, on 18 November 2026' in PlatformRunGuards'
+> docstring (line 3399). README.md lines 72 to 76 directly contradict those statements, recording that
+> tests/test_platforms.py already ran and passed on GitHub's hosted Windows and macOS runners on 12 November and 13
+> November 2026; 18 November was only the first run since the later code changes (and involved two workflow attempts).
+> Neither OPEN_FINDINGS.md nor PlatformRunGuards' docstring includes those earlier dates, so readers are directly
+> misled about prior platform test history.
+
+Note: The README, this file and the test's docstring now call the run of 18 November the tests' first on GitHub's
+runners since 13 November; the README gives the runs of 12 and 13 November above it. Wording only: no test checks these
+sentences.
+
+### F02: broken, rated high
+
+> PlatformRunGuards can silently pass a class that takes another class's test parts by an assignment in its body
+> without that class's skips, narrower than README.md lines 81 to 82 and 285 to 286 claim: (1) line 3415 inspects only
+> direct ast.Assign statements in node.body, missing annotated assignments (ast.AnnAssign, despite 'from __future__
+> import annotations' at line 26) and conditional/try-wrapped assignments in class bodies; (2) lines 3416 to 3417
+> require part.value inside ast.Attribute to be an ast.Name matching a top-level class name, missing class-body
+> aliases (S = SessionLayer; setUp = S.setUp), instance-based assignments (SessionLayer().setUp), and
+> getattr(SessionLayer, 'setUp') (a pattern used in line 2545); and (3) skips() (lines 3408 to 3411) reads only
+> positional Call/Attribute class decorators (@x.skipIf(arg) / @x.skipUnless(arg)), ignoring keyword arguments
+> (condition=...), directly imported @skipIf(...), @unittest.skip, skipTest, and method-level skips on borrowed
+> methods (used in FirstReadSupervisorStart and FirstReadLow). Conversely, literal AST text comparison and hardcoding
+> 'FirstReadRecovery' in borrowers (line 3423) can cause false failures if a borrower uses equivalent skip syntax
+> (e.g. @unittest.skipUnless(not WINDOWS, ...)) or method skips, or if FirstReadRecovery is refactored away from
+> class-body assignment.
+
+Note: Unchanged in the code, and open. The README now says which ways of taking another class's parts, and of writing or
+placing a skip, the test reads and which it does not, that it fails a class whose skip says the same in other words or
+stands where it does not read, and that it fails if its search no longer finds `FirstReadRecovery`; the test's docstring
+says what it reads. As the tests stand, no class of either test file takes another's parts by an annotated assignment,
+has a class decorator of another form, calls `skipTest` or is nested in another, by a search of both files.
+
+### F03: broken, rated medium
+
+> PlatformRunGuards misses cross-class part-borrowing routes inside methods that existing tests in
+> tests/test_platforms.py already use and likely future test additions would use, and does not check
+> tests/test_turnstile.py. Existing tests in tests/test_platforms.py call another class's methods directly
+> (FirstReadSessionIdentity -> SolReadSessionLayer.job, FirstReadLow -> SolReadSupervisor.supervise, CtypesKernel32 ->
+> FakeKernel32.OpenJobObjectW) and instantiate other test classes to reuse helpers (FourthReadRecords(),
+> FifthReadCommands(), SecondReadWording() at lines 2544, 3089, 3224, 3269, 3368). A new test calling
+> SessionLayer.tool(self, ...) or SessionLayer().setUp() inside a method without @unittest.skipIf(WINDOWS, ...) would
+> pass PlatformRunGuards (I infer) and fail on Windows.
+
+Note: Unchanged in the code, and open. The README and the test's docstring now say that the test does not read parts
+taken inside a method, or `tests/test_turnstile.py`. As the tests stand, each name of another class inside a method, in
+either test file, by any route, has the skips of its source, by a search of every name in both files.
+
+### F04: misleading, rated medium
+
+> The summary table in README.md line 70 states '**tested on GitHub's runners only**, last on 18 November 2026' for
+> both Windows and macOS beside Linux's 'implemented and live-tested'. Read without the paragraph below (lines 76 to
+> 82), this misleads a reader into believing the current tree ([the version read]) was last tested on GitHub's runners
+> on 18 November 2026 and succeeded on both platforms, whereas [the version read] has not run on GitHub's runners yet,
+> all four Windows jobs of [the version before it] on 18 November failed, and macOS Python 3.14 never acquired a
+> runner.
+
+Note: The table's row now says that the run of 18 November was of the version before this one, and points to the
+paragraph under it, which gives that run's result. Wording only: no test checks this row.
+
+### F05: wrong, rated low
+
+> Pre-existing diagnostic bug in unchanged turnstile.py: when TURNSTILE_LAYER names a layer valid for another
+> operating system (for example 'session' on Windows, or 'windows' on macOS as exercised in
+> Static.test_a_layer_this_system_cannot_run_is_refused), line 109 sets LAYER = 'none', and layer_problem() at line
+> 1294 returns 'Turnstile runs on Linux, Windows and macOS, not on {SYSTEM}', blaming a supported OS instead of naming
+> {LAYER} (unlike step_problem() at line 1901, which correctly reports 'not on the {LAYER} layer').
+
+Note: Unchanged, and open: in code older than the change this read checked. On Linux, with `TURNSTILE_LAYER` set to
+`windows` or to a name no system has, the layer is `none` and the message a run meets says that Turnstile runs on Linux,
+Windows and macOS, not on linux: tried. This version changes no code.
