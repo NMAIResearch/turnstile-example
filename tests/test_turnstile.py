@@ -25,6 +25,15 @@ Temporary paths may contain spaces. A command found on the path that cannot be s
 memory groups on (the first read's F03): the exec step in the job's scope reports the failed exec, and a job whose
 memory group systemd-run cannot start is refused with 2 too (against a fake systemd-run); through the exec step the
 job keeps its own status, output, signals and locale, and holds no descriptor of Turnstile's.
+Default caps: each shipped default cap, and the fallback for a missing one, is 8 GiB and fits beside the reserve where
+24 does not; an asked-for cap that does not fit still waits. A job that waits says why in status, with its cap and
+whether that is the settings' default; its record goes when it starts or is interrupted; a record whose job has gone is
+left out by status and removed by the next job that begins to wait; a file that is no such record is left alone; a
+record that cannot be written leaves the wait as it is; a GPU job's ticket is never rewritten.
+The --flatpak guard (FlatpakGuard, against fakes; FlatpakGuardLive, for real where bwrap, xdg-dbus-proxy and the
+standard session bus are there): it is refused before any wait where it cannot work; its bus lets through named keyring
+calls and nothing else; the payload starts only once the bus is ready and never without it; the proxy ends after every
+process of the job; the lock descriptors reach the job; a job without --flatpak starts as before.
 Not separately tested: the second admission check made while holding the lock (its race window is too narrow).
 """
 from __future__ import annotations
@@ -38,6 +47,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,6 +67,9 @@ WIN = [{"name": "morning", "start": "05:55", "end": "06:45"}]
 REG = {"projects": [{"id": "project-a", "lane": "lane1", "status": "published"},
                     {"id": "support-tool", "lane": "support", "status": "active"},
                     {"id": "old-project", "lane": "lane0", "status": "closed"}]}
+
+AVAILABLE = 35.2  # GiB: a cap of 24 GiB does not fit beside the 12 GiB reserve, the shipped default of 8 does
+SHIPPED = HERE.parent / "turnstile.json"
 
 
 def groups_work() -> bool:
@@ -90,6 +103,21 @@ def catches(pid: int, signum: int) -> bool:
 
 
 class PureFunctions(unittest.TestCase):
+    def test_a_waiting_record_that_failed_is_tried_again_and_no_failure_reaches_the_wait(self):
+        path = mock.MagicMock()
+        for part in ("waiting_jobs", "write_json"):
+            for error in (PermissionError("synthetic"), RecursionError("synthetic"), ValueError("synthetic")):
+                record = {"id": "a"}
+                with self.subTest(part=part, error=error), mock.patch.object(turnstile, "waiting_jobs") as clean, \
+                        mock.patch.object(turnstile, "write_json") as write:
+                    {"waiting_jobs": clean, "write_json": write}[part].side_effect = [error, None]
+                    for _look in range(4):  # the reason stays the same: written until a write succeeds, then no more
+                        turnstile.note_wait(path, record, "needs 1 GiB")
+                    self.assertEqual(write.call_count, 2 if part == "write_json" else 1)
+                    self.assertEqual(record["waiting_for"], "needs 1 GiB")
+                    turnstile.note_wait(path, record, "all 6 normal slots in use")
+                    self.assertEqual(write.call_args.args[1]["waiting_for"], "all 6 normal slots in use")
+
     def test_order_classes_then_first_come(self):
         t = [{"id": "a", "class": "other", "enqueued_at": "1"}, {"id": "b", "class": "research", "enqueued_at": "2"},
              {"id": "c", "class": "other", "enqueued_at": "0"}, {"id": "d", "class": "scheduled", "enqueued_at": "3"}]
@@ -170,6 +198,19 @@ class PureFunctions(unittest.TestCase):
                 contextlib.redirect_stderr(Broken()):
             turnstile.wait_for_scope("turnstile-test-scope", {"id": "t", "owner": "t"})
         self.assertEqual(run.call_count, 3)  # it went on waiting until systemd reported the group inactive
+
+    def test_the_shipped_default_caps_fit_beside_the_reserve(self):
+        shipped = json.loads(SHIPPED.read_text(encoding="utf-8"))
+        for key in ("job_ram_gib", "worker_ram_gib"):
+            self.assertLessEqual(shipped[key] + shipped["ram_reserve_gib"], AVAILABLE, key)
+            self.assertEqual(shipped[key], 8, key)  # the value the README gives
+
+    def test_a_missing_default_falls_back_to_a_cap_that_fits(self):
+        for key in ("job_ram_gib", "worker_ram_gib"):
+            ram, why = turnstile.ram_cap(argparse.Namespace(ram=None), {"ram_cap_max_gib": 44}, key)
+            self.assertEqual(why, "")
+            self.assertLessEqual(ram + 12, AVAILABLE, key)
+            self.assertEqual(ram, 8, key)  # as in the shipped settings
 
 
 class Process(unittest.TestCase):
@@ -271,6 +312,16 @@ class Process(unittest.TestCase):
         while not path.exists() and time.time() < until:
             time.sleep(0.05)
         self.assertTrue(path.exists(), path)
+
+    def wait_for_status(self, text, seconds=30):
+        """Status as soon as it shows text."""
+        until, out = time.time() + seconds, ""
+        while time.time() < until:
+            out = self.status()
+            if text in out:
+                return out
+            time.sleep(0.1)
+        self.fail(f"status never showed {text!r}:\n{out}")
 
     def read_events(self):
         rows = [line.split() for line in self.events.read_text().splitlines()] if self.events.exists() else []
@@ -487,21 +538,26 @@ class Process(unittest.TestCase):
 
     def orphaned_job_command(self):
         """A job whose main process starts a longer-lived process (holding none of the job's descriptors, as Python's
-        subprocess does by default) and ends 0.8 s later; that process records its end 2.5 s after it started."""
+        subprocess does by default) and ends 0.8 s later; that process records its end 2.5 s after it started. The file
+        orphan-started says that the job itself has begun (kill_launcher_after_start)."""
         events = shlex.quote(str(self.events))
         grand = f"sleep 2.5; echo end grand $(date +%s.%N) >> {events}"
-        return [sys.executable, "-c", f"import subprocess, time\nsubprocess.Popen(['sh', '-c', {grand!r}], stdin=subprocess.DEVNULL, "
+        return [sys.executable, "-c", f"import subprocess, time\nopen({str(self.tmp / 'orphan-started')!r}, 'w').close()\n"
+                                      f"subprocess.Popen(['sh', '-c', {grand!r}], stdin=subprocess.DEVNULL, "
                                       f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\ntime.sleep(0.8)\n"]
 
     def kill_launcher_after_start(self, launcher, record):
-        """Kill Turnstile itself once the job's record names the job's process, as when its terminal is closed, and
-        return once that main process has ended too."""
+        """Kill Turnstile itself once the job's record names the job's process and the job has begun, as when its terminal
+        is closed, and return once that main process has ended too. Killed before the job's start step has reported, on a
+        busy machine up to a second after the record, Turnstile takes the job with it: nothing of it ever runs, which is
+        not what these tests are about."""
         until, child = time.time() + 30, None
         while child is None and time.time() < until:
             with contextlib.suppress(OSError, ValueError, KeyError):
                 child = json.loads(record.read_text())["child_pid"]
             time.sleep(0.05)
         self.assertIsNotNone(child, "the job never started")
+        self.wait_for(self.tmp / "orphan-started")
         launcher.kill()
         launcher.wait()
         until = time.time() + 30
@@ -851,6 +907,239 @@ class Process(unittest.TestCase):
         with open(self.tmp / "state" / "gpu.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free once that process has ended
 
+    def test_jobs_that_name_no_cap_start_with_the_shipped_defaults(self):
+        shipped = json.loads(SHIPPED.read_text(encoding="utf-8"))
+        self.write_config(**{k: shipped[k] for k in ("job_ram_gib", "worker_ram_gib", "ram_reserve_gib")})
+        self.set_available(AVAILABLE)
+        procs = [self.job("gpu", seconds=0.1), self.cap_job("cpu", seconds=0.1),
+                 self.worker("w", "normal", 5, self.script("w", 0.1)[1:])]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=30), 0)
+        self.assertEqual(sorted(n for k, n, _t in self.read_events() if k == "end"), ["cpu", "gpu", "w"])
+
+    def test_an_asked_for_cap_that_does_not_fit_beside_the_reserve_still_waits(self):
+        self.set_available(AVAILABLE)
+        cmd = [sys.executable, str(TOOL), "run", "--class", "other", "--mem", "100", "--ram", "24", "--max", "5", "--owner", "big"]
+        p = subprocess.Popen(cmd + self.script("big", 0.1), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.reap, p)
+        out = self.wait_for_status("waiting: needs 24 GiB of RAM beside a 12 GiB reserve, 35.2 GiB available")
+        self.assertFalse(self.events.exists())
+        self.assertIn("1. big (other), 100 MiB, 5.0 min", out)
+        self.assertIn("RAM cap 24 GiB;", out)  # asked for with --ram, so not the settings default
+        self.assertNotIn("settings default", out)
+        self.set_available(40)
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertIn("Waiting: 0", self.status())
+
+    def test_status_names_why_a_gpu_job_waits(self):
+        self.write_config(job_ram_gib=24)
+        self.set_available(AVAILABLE)
+        p = self.job("render")
+        out = self.wait_for_status("waiting: needs 24 GiB of RAM beside a 12 GiB reserve, 35.2 GiB available")
+        self.assertIn("1. render (other)", out)
+        self.assertIn("RAM cap 24 GiB (settings default)", out)
+        self.assertIn("(the cap is the settings default job_ram_gib; give --ram GIB if the job needs less)", out)
+        self.set_available(40)
+        self.assertEqual(p.wait(timeout=30), 0)
+
+    def test_status_names_why_a_capped_job_and_a_worker_wait(self):
+        self.set_available(12.5)  # 0.5 GiB beside the 12 GiB reserve; each cap is 1 GiB
+        cpu, w = self.cap_job("cpu", seconds=0.1), self.worker("w", "normal", 5, self.script("w", 0.1)[1:])
+        out = self.wait_for_status("Waiting without GPU: 2")
+        self.assertIn("cpu (cap), 5.0 min", out)
+        self.assertIn("w (worker, normal), 5.0 min", out)
+        self.assertEqual(out.count("waiting: needs 1 GiB of RAM beside a 12 GiB reserve, 12.5 GiB available"), 2)
+        self.assertIn("settings default job_ram_gib", out)
+        self.assertIn("settings default worker_ram_gib", out)
+        self.set_available(20)
+        self.assertEqual(cpu.wait(timeout=30), 0)
+        self.assertEqual(w.wait(timeout=30), 0)
+        self.assertIn("Waiting without GPU: 0", self.status())
+        self.assertEqual(list((self.tmp / "state" / "waiting").glob("*.wait")), [])  # each removed its record as it started
+
+    def test_status_names_why_a_worker_waits_for_a_slot(self):
+        busy = self.worker("busy", "normal", 5, ["sleep", "3"])
+        self.wait_for(self.tmp / "state" / "slots" / "normal-0.json")
+        later = self.worker("later", "normal", 5, ["true"])
+        out = self.wait_for_status("waiting: all 1 normal slots in use")
+        self.assertIn("later (worker, normal)", out)
+        self.assertEqual(busy.wait(timeout=30), 0)
+        self.assertEqual(later.wait(timeout=30), 0)
+        self.assertIn("Waiting without GPU: 0", self.status())
+
+    def test_a_waiting_record_whose_job_has_gone_is_left_out_and_cleared(self):
+        waiting = self.tmp / "state" / "waiting"
+        waiting.mkdir(parents=True)
+        ghost = waiting / "0-999999999.wait"
+        ghost.write_text(json.dumps({"id": "0-999999999", "kind": "cap", "owner": "ghost", "pid": 999999999,
+                                     "enqueued_at": "2026-11-01T01:18:05", "ram_gib": 24, "waiting_for": "needs 24 GiB"}))
+        out = self.status()
+        self.assertIn("Waiting without GPU: 0", out)
+        self.assertNotIn("ghost", out)
+        self.assertTrue(ghost.exists())  # status only reads
+        self.set_available(12.5)
+        cpu = self.cap_job("cpu", seconds=0.1)
+        self.wait_for_status("Waiting without GPU: 1")
+        self.assertFalse(ghost.exists())  # the next job that waits removed it
+        self.set_available(20)
+        self.assertEqual(cpu.wait(timeout=30), 0)
+
+    def test_an_interrupted_waiting_job_removes_its_record(self):
+        self.set_available(12.5)
+        cpu, w = self.cap_job("cpu"), self.worker("w", "normal", 5, ["true"])
+        self.wait_for_status("Waiting without GPU: 2")
+        for p in (cpu, w):
+            p.send_signal(signal.SIGTERM)
+            self.assertEqual(p.wait(timeout=30), 130)
+        self.assertEqual(list((self.tmp / "state" / "waiting").glob("*.wait")), [])
+        self.assertIn("Waiting without GPU: 0", self.status())
+
+    def test_a_waiting_record_that_cannot_be_written_leaves_the_wait_as_it_is(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / "waiting").write_text("not a folder")  # every waiting record write fails
+        self.set_available(12.5)
+        cpu = subprocess.Popen([sys.executable, str(TOOL), "cap", "--max", "5", "--owner", "cpu"] + self.script("cpu", 0.1),
+                               env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.reap, cpu)
+        time.sleep(1.0)
+        self.assertIsNone(cpu.poll())  # still waiting, not failed
+        self.assertIn("Waiting without GPU: 0", self.status())  # status reads on past the damaged entry
+        self.set_available(20)
+        _out, err = cpu.communicate(timeout=30)
+        self.assertEqual(cpu.returncode, 0, err)
+        self.assertIn("turnstile: waiting: needs 1 GiB of RAM beside a 12 GiB reserve, 12.5 GiB available", err)
+        self.assertEqual(sorted(n for k, n, _t in self.read_events() if k == "end"), ["cpu"])
+
+    def test_status_changes_nothing_while_jobs_wait(self):
+        self.write_config(job_ram_gib=24)
+        self.set_available(AVAILABLE)
+        gpu, cpu = self.job("gpu"), self.cap_job("cpu")
+        until = time.time() + 30
+        while self.status().count("(settings default); waiting: needs 24 GiB") < 2 and time.time() < until:
+            time.sleep(0.1)  # both records now name their reason, which stays the same while memory does
+        self.assertEqual(self.status().count("(settings default); waiting: needs 24 GiB"), 2)
+        before = self.snapshot(self.tmp / "state")
+        self.status()
+        self.assertEqual(self.snapshot(self.tmp / "state"), before)
+        self.set_available(40)
+        self.assertEqual(gpu.wait(timeout=30), 0)
+        self.assertEqual(cpu.wait(timeout=30), 0)
+
+    def test_a_ticket_from_before_these_fields_existed_is_still_listed(self):
+        queue = self.tmp / "state" / "queue"
+        queue.mkdir(parents=True)
+        waiter = subprocess.Popen(["sleep", "5"])
+        self.addCleanup(self.reap, waiter)
+        (queue / f"1-{waiter.pid}.json").write_text(json.dumps({"id": f"1-{waiter.pid}", "class": "other", "pid": waiter.pid,
+                                                                 "enqueued_at": "2026-11-01T01:18:05.000000", "owner": "old",
+                                                                 "mem_mib": 4000, "max_minutes": 40}))
+        out = self.status()
+        self.assertIn("Waiting: 1\n  1. old (other), 4000 MiB, 40 min, queued 2026-11-01T01:18:05\n", out)
+
+    def test_a_gpu_job_s_reason_never_touches_its_ticket(self):
+        """The order of the queue rests on the ticket, which other waiting jobs read: the reason, which changes while the
+        job waits, has a record of its own, removed when the job starts or is interrupted."""
+        self.set_available(12.5)
+        first, second = self.job("first", seconds=0.1), self.job("second", seconds=0.1)
+        self.wait_for_status("waiting: needs 1 GiB of RAM beside a 12 GiB reserve, 12.5 GiB available")
+        self.wait_for_status("waiting: 1 job(s) ahead")
+
+        def files():
+            return {p.name: (p.stat().st_ino, p.read_bytes()) for p in (self.tmp / "state" / "queue").glob("*.json")}
+
+        before = files()
+        self.assertEqual(len(before), 2)
+        self.set_available(12.75)
+        out = self.wait_for_status("12.8 GiB available")
+        self.assertEqual(files(), before)
+        self.assertIn("Waiting without GPU: 0", out)  # a GPU job is listed once, in the queue
+        second.send_signal(signal.SIGTERM)
+        self.assertEqual(second.wait(timeout=30), 130)
+        self.set_available(20)
+        self.assertEqual(first.wait(timeout=30), 0)
+        for folder in ("queue", "waiting"):
+            self.assertEqual(list((self.tmp / "state" / folder).iterdir()), [], folder)
+
+    def test_a_waiting_folder_that_is_a_link_to_the_queue_costs_no_ticket(self):
+        state = self.tmp / "state"
+        (state / "queue").mkdir(parents=True)
+        (state / "waiting").symlink_to("queue")
+        self.set_available(12.5)
+        first = self.job("first", seconds=0.3)
+        self.wait_for_status("Waiting: 1")
+        second = self.job("second", seconds=0.1)
+        out = self.wait_for_status("waiting: 1 job(s) ahead")
+        self.assertIn("Waiting: 2\n  1. first (other)", out)
+        self.assertEqual([json.loads(p.read_text())["class"] for p in (state / "queue").glob("*.json")], ["other"] * 2)
+        self.set_available(20)
+        for p in (first, second):
+            self.assertEqual(p.wait(timeout=30), 0)
+        self.assertEqual([(k, n) for k, n, _t in self.read_events()],
+                         [("start", "first"), ("end", "first"), ("start", "second"), ("end", "second")])
+
+    def test_a_waiting_folder_that_cannot_be_searched_leaves_the_wait_as_it_is(self):
+        waiting = self.tmp / "state" / "waiting"
+        waiting.mkdir(parents=True)
+        waiting.chmod(0)
+        self.addCleanup(waiting.chmod, 0o755)
+        self.set_available(12.5)
+        jobs = [self.job("gpu", seconds=0.1), self.cap_job("cpu", seconds=0.1)]
+        time.sleep(1.0)
+        self.assertEqual([p.poll() for p in jobs], [None, None])
+        self.set_available(20)
+        self.assertEqual([p.wait(timeout=30) for p in jobs], [0, 0])
+
+    def test_a_job_that_started_is_not_listed_as_waiting_when_its_record_could_not_be_removed(self):
+        self.set_available(12.5)
+        jobs = [self.cap_job("cpu", seconds=2), self.worker("w", "normal", 5, self.script("w", 2)[1:])]
+        self.wait_for_status("Waiting without GPU: 2")
+        waiting = self.tmp / "state" / "waiting"
+        waiting.chmod(0o555)  # nothing in it can be removed or replaced
+        self.addCleanup(waiting.chmod, 0o755)
+        self.set_available(20)
+        out = self.wait_for_status("Worker slots (normal): 1 of 1")
+        while "Capped jobs without GPU: 1" not in out:
+            out = self.wait_for_status("Capped jobs without GPU: 1")
+        self.assertIn("Waiting without GPU: 0", out)
+        self.assertEqual([p.wait(timeout=30) for p in jobs], [0, 0])
+
+    def test_a_ticket_s_reason_comes_only_from_its_own_launcher_s_record(self):
+        self.set_available(12.5)
+        gpu = self.job("gpu", seconds=0.1)
+        self.wait_for_status("waiting: needs 1 GiB")
+        waiting, me = self.tmp / "state" / "waiting", {"pid": os.getpid(), "pid_started": turnstile.proc_start(os.getpid())}
+        own = next(waiting.glob("*.wait"))
+        other = {**json.loads(own.read_text()), **me, "enqueued_at": "9", "waiting_for": "another job's reason"}
+        (waiting / "zz.wait").write_text(json.dumps(other))
+        self.assertIn("waiting: needs 1 GiB", self.status())
+        own.write_text(json.dumps(other))  # damaged: the right name and id, but another live process
+        out = self.status()
+        self.assertIn("Waiting: 1\n  1. gpu (other)", out)
+        self.assertNotIn("another job's reason", out)
+        self.set_available(20)
+        self.assertEqual(gpu.wait(timeout=30), 0)
+
+    def test_a_file_in_waiting_that_is_no_such_record_is_left_out_and_left_alone(self):
+        waiting = self.tmp / "state" / "waiting"
+        waiting.mkdir(parents=True)
+        good = {"id": "g", "kind": "cap", "pid": os.getpid(), "pid_started": turnstile.proc_start(os.getpid())}
+        bad = {"a": "{", "b": "[1]", "c": json.dumps({**good, "pid": True}), "d": json.dumps({**good, "pid": 10 ** 20}),
+               "e": json.dumps({**good, "kind": None}), "f": json.dumps({k: v for k, v in good.items() if k != "id"}),
+               "h": json.dumps(good), "i": json.dumps({**good, "id": "i", "kind": "of no kind Turnstile writes"})}
+        for name, text in bad.items():
+            (waiting / f"{name}.wait").write_text(text)
+        (waiting / "g.wait").write_text(json.dumps({**good, "ram_gib": "much", "waiting_for": 7}))
+        out = self.status()
+        # What the good record lacks, or names as something else, is not shown.
+        self.assertIn("Waiting without GPU: 1\n  unknown (cap), unknown min, queued unknown\n", out)
+        self.set_available(12.5)
+        cpu = self.cap_job("cpu", seconds=0.1)
+        self.wait_for_status("Waiting without GPU: 2")
+        self.assertEqual("".join(sorted(p.stem for p in waiting.glob("?.wait"))), "abcdefghi")
+        self.set_available(20)
+        self.assertEqual(cpu.wait(timeout=30), 0)
+
 
 @unittest.skipUnless(groups_work(), "systemd-run --user --scope does not work here")
 class MemoryGroups(Process):
@@ -905,6 +1194,522 @@ class MemoryGroups(Process):
         self.assertGreaterEqual(done[0]["peak_gib"], 0.06)
 
 
+class FlatpakGuard(unittest.TestCase):
+    """The --flatpak guard, against fakes: nothing here starts bwrap, a proxy or a Flatpak program."""
+
+    def setUp(self):
+        layer = mock.patch.object(turnstile, "LAYER", "linux")  # also when the tests run with TURNSTILE_LAYER set
+        layer.start()
+        self.addCleanup(layer.stop)
+
+    def test_flatpak_declaration_is_accepted_on_every_launch_route(self):
+        for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]),
+                               ("worker", ["--kind", "normal"])):
+            with self.subTest(route=route), mock.patch.object(turnstile, "cmd_" + route, return_value=0) as launch, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    result = turnstile.main([route, *options, "--flatpak", "--max", "1", "--owner", "fake", "--", "true"])
+                except SystemExit as error:
+                    result = error.code
+                self.assertEqual(result, 0, "--flatpak must be accepted before the payload")
+                self.assertTrue(launch.call_args.args[0].flatpak)
+
+    def test_undeclared_grouped_argv_is_byte_for_byte_the_original_path(self):
+        payload = ['python3', 'nested turnstile.py', 'cap', '--', 'true']
+        cfg = {'memory_groups': True, 'swap_cap_gib': 2}
+        # The argv before the processor limit, which is its one addition, just before the payload.
+        before_limit = ['systemd-run', '--user', '--scope', '--quiet', '--unit=unit', '-p', 'MemoryMax=1024M',
+                        '-p', 'MemorySwapMax=2048M', '-p', 'OOMPolicy=kill', '--', *payload]
+        split = before_limit.index('--')
+        expected = [*before_limit[:split], '-p', 'CPUQuota=1400%', *before_limit[split:]]
+        with mock.patch.object(turnstile, 'machine_threads', return_value=28):
+            self.assertEqual(turnstile.grouped(cfg, 'unit', 1, payload), (expected, 'unit'))
+        self.assertEqual(turnstile.grouped({'memory_groups': False}, 'unit', 1, payload), (payload, None))
+
+    def test_declared_payload_enters_scope_before_proxy_and_keeps_grant_fds(self):
+        command, scope = turnstile.grouped({}, 'unit', 1, ['sh', '-c', 'flatpak run anything'], True, (47, 52))
+        self.assertEqual(scope, 'unit')
+        split = command.index('--')
+        self.assertEqual(command[0], 'systemd-run')
+        helper = command[split + 1:]
+        self.assertEqual(helper[:3], [sys.executable, '-B', '-I'])
+        self.assertIn('_flatpak-job', helper)
+        self.assertEqual(helper[helper.index('--unit') + 1], 'unit')
+        self.assertEqual(helper[helper.index('--keep-fd'):helper.index('--')], ['--keep-fd', '47', '--keep-fd', '52'])
+        self.assertEqual(helper[helper.index('--') + 1:], ['sh', '-c', 'flatpak run anything'])
+
+    def test_filter_is_closed_except_for_named_keyring_methods(self):
+        with mock.patch.dict(os.environ, {'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/fake/bus'}):
+            argv = turnstile.flatpak_proxy_command(pathlib.Path('/job/bus'), 19)
+        self.assertEqual(argv[:6], ['xdg-dbus-proxy', 'unix:path=/fake/bus', '/job/bus', '--fd=19', '--filter', '--log'])
+        rules = argv[6:]
+        expected = []
+        for interface, methods, path in (
+            ('org.freedesktop.Secret.Service', ('OpenSession', 'ReadAlias', 'SearchItems', 'Unlock', 'GetSecrets', 'CreateCollection'), ''),
+            ('org.freedesktop.Secret.Collection', ('SearchItems', 'CreateItem'), '/*'),
+            ('org.freedesktop.Secret.Item', ('GetSecret', 'SetSecret'), '/*'),
+            ('org.freedesktop.Secret.Session', ('Close',), '/session/*'),
+            ('org.freedesktop.Secret.Prompt', ('Prompt', 'Dismiss'), '/prompt/*'),
+            ('org.freedesktop.DBus.Properties', ('Get', 'GetAll'), ''),
+            ('org.freedesktop.DBus.Properties', ('Get', 'GetAll'), '/*'),
+        ):
+            expected.extend(f'--call=org.freedesktop.secrets={interface}.{method}@/org/freedesktop/secrets{path}' for method in methods)
+        expected.append('--broadcast=org.freedesktop.secrets=org.freedesktop.Secret.Prompt.Completed@/org/freedesktop/secrets/prompt/*')
+        self.assertEqual(rules, expected)
+        self.assertFalse(any('portal' in rule or 'systemd1' in rule or rule.startswith(('--talk', '--own', '--see')) for rule in rules))
+
+    def test_wrapper_replaces_the_real_bus_path_and_environment_and_hides_manager(self):
+        runtime = f'/run/user/{os.getuid()}'
+        argv = turnstile.flatpak_wrap(['flatpak', 'run', 'app'], pathlib.Path('/job/bus'), (47,))
+        self.assertEqual(argv[:9], ['bwrap', '--dev-bind', '/', '/', '--tmpfs', runtime + '/systemd', '--bind', '/job/bus', runtime + '/bus'])
+        self.assertIn(['--setenv', 'DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + runtime + '/bus'], [argv[i:i+3] for i in range(len(argv))])
+        self.assertIn('--unsetenv', argv)
+        self.assertIn('DBUS_STARTER_ADDRESS', argv)
+        self.assertIn('DBUS_STARTER_BUS_TYPE', argv)
+        self.assertIn(['--sync-fd', '47'], [argv[i:i+2] for i in range(len(argv))])
+        self.assertNotIn('--die-with-parent', argv)
+        self.assertEqual(argv[-4:], ['--', 'flatpak', 'run', 'app'])
+
+    def preflight(self, cfg=None, env=None, binary=None, socket_ok=True, manager_ok=True, probe=None):
+        runtime = f'/run/user/{os.getuid()}'
+        clean = {'XDG_RUNTIME_DIR': runtime, 'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus'}
+        if env:
+            clean.update(env)
+        if probe is None:
+            probe = subprocess.CompletedProcess(['bwrap'], 0, '', '')
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(turnstile, 'STATE', pathlib.Path('/short/state')), \
+                mock.patch.object(turnstile.shutil, 'which', side_effect=lambda name: None if name == binary else '/fake/' + name), \
+                mock.patch.object(pathlib.Path, 'resolve', lambda path: path), \
+                mock.patch.object(pathlib.Path, 'is_dir', return_value=manager_ok), \
+                mock.patch.object(pathlib.Path, 'is_symlink', return_value=False), \
+                mock.patch.object(pathlib.Path, 'is_socket', return_value=socket_ok), \
+                mock.patch.object(turnstile.subprocess, 'run', side_effect=probe if isinstance(probe, Exception) else None,
+                                  return_value=probe) as run:
+            result = turnstile.flatpak_problem({} if cfg is None else cfg)
+        return result, run
+
+    def test_preflight_checks_dependencies_before_any_probe(self):
+        for binary in ('bwrap', 'xdg-dbus-proxy'):
+            why, run = self.preflight(binary=binary)
+            self.assertIn(binary, why)
+            run.assert_not_called()
+        why, run = self.preflight(cfg={'memory_groups': False})
+        self.assertIn('needs memory groups', why)
+        run.assert_not_called()
+
+    def test_preflight_rejects_missing_nonstandard_or_alternative_bus(self):
+        for env, socket_ok, manager_ok in (({'DBUS_SESSION_BUS_ADDRESS': ''}, True, True),
+                ({'DBUS_SESSION_BUS_ADDRESS': 'unix:abstract=fake'}, True, True),
+                ({'DBUS_SESSION_BUS_ADDRESS': f'unix:path=/run/user/{os.getuid()}/bus;unix:path=/other'}, True, True),
+                ({}, False, True), ({'XDG_RUNTIME_DIR': '/other'}, True, True), ({}, True, False)):
+            with self.subTest(env=env, socket=socket_ok, manager=manager_ok):
+                why, run = self.preflight(env=env, socket_ok=socket_ok, manager_ok=manager_ok)
+                self.assertIsNotNone(why)
+                run.assert_not_called()
+
+    def test_preflight_probes_bwrap_and_reports_failure_without_payload(self):
+        why, run = self.preflight()
+        self.assertIsNone(why)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], 'bwrap')
+        self.assertEqual(argv[argv.index('--') + 1:], [sys.executable, '-I', '-S', '-c', ''])
+        self.assertIn('--sync-fd', argv)
+        self.assertEqual(len(run.call_args.kwargs['pass_fds']), 1)
+        for failure in (OSError('synthetic'), subprocess.TimeoutExpired('bwrap', 30),
+                        subprocess.CompletedProcess(['bwrap'], 1, '', 'synthetic')):
+            why, _run = self.preflight(probe=failure)
+            self.assertIsNotNone(why)
+
+    def test_long_socket_path_is_refused_without_starting_proxy(self):
+        runtime = f'/run/user/{os.getuid()}'
+        with mock.patch.dict(os.environ, {'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus', 'XDG_RUNTIME_DIR': runtime}), \
+                mock.patch.object(turnstile, 'STATE', pathlib.Path('/' + 'a'*105)), \
+                mock.patch.object(turnstile.shutil, 'which', return_value='/fake/tool'), \
+                mock.patch.object(pathlib.Path, 'resolve', lambda path: path), \
+                mock.patch.object(pathlib.Path, 'is_dir', return_value=True), \
+                mock.patch.object(pathlib.Path, 'is_socket', return_value=True), \
+                mock.patch.object(pathlib.Path, 'is_symlink', return_value=False), \
+                mock.patch.object(turnstile.subprocess, 'run') as run:
+            self.assertIn('TURNSTILE_STATE', turnstile.flatpak_problem({}))
+        run.assert_not_called()
+
+    def test_each_entry_refuses_before_groups_queues_slots_or_payload(self):
+        for route, options in (('cap', []), ('run', ['--class', 'other', '--mem', '0']), ('worker', ['--kind', 'normal'])):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(turnstile, 'STATE', pathlib.Path(folder)/'untouched'), \
+                    mock.patch.object(turnstile, 'config', return_value={}), \
+                    mock.patch.object(turnstile, 'flatpak_problem', return_value='synthetic: xdg-dbus-proxy is missing'), \
+                    mock.patch.object(turnstile, 'refuse_without_group') as groups, \
+                    mock.patch.object(turnstile, 'run_child') as child, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(turnstile.main([route, *options, '--flatpak', '--max', '1', '--owner', 'fake', '--', 'true']), 2)
+                self.assertIn('xdg-dbus-proxy', err.getvalue())
+                self.assertFalse((pathlib.Path(folder)/'untouched').exists())
+                groups.assert_not_called()
+                child.assert_not_called()
+
+    def test_all_launch_routes_pass_the_declaration_and_their_lock_fds(self):
+        for route, options in (('cap', []), ('run', ['--class', 'other', '--mem', '0']), ('worker', ['--kind', 'normal'])):
+            for declared in (False, True):
+                with self.subTest(route=route, declared=declared), tempfile.TemporaryDirectory() as folder, \
+                        mock.patch.object(turnstile, 'STATE', pathlib.Path(folder)), \
+                        mock.patch.object(turnstile, 'config', return_value={'windows': []}), \
+                        mock.patch.object(turnstile, 'flatpak_problem', return_value=None) as guard, \
+                        mock.patch.object(turnstile, 'refuse_without_group', return_value=False), \
+                        mock.patch.object(turnstile, 'ram_short', return_value=None), \
+                        mock.patch.object(turnstile, 'gpu_memory', return_value={'free': 10000}), \
+                        mock.patch.object(turnstile, 'proc_start', return_value='fake'), \
+                        mock.patch.object(turnstile, 'run_child', return_value=0) as child:
+                    argv = [route, *options, *(['--flatpak'] if declared else []), '--max', '1', '--owner', 'fake', '--', 'true']
+                    self.assertEqual(turnstile.main(argv), 0)
+                    cmd = child.call_args.args[0]
+                    self.assertEqual('_flatpak-job' in cmd, declared)
+                    self.assertEqual(guard.call_count, int(declared))
+                    if route != 'cap' and declared:
+                        self.assertEqual(int(cmd[cmd.index('--keep-fd') + 1]), child.call_args.kwargs['keep'][0])
+
+    def test_internal_dispatch_passes_payload_and_grants(self):
+        with mock.patch.object(turnstile, 'flatpak_job', return_value=7) as job:
+            self.assertEqual(turnstile.main(['_flatpak-job', '--unit', 'fake', '--keep-fd', '19', '--', 'echo', 'test']), 7)
+        job.assert_called_once_with('fake', ['echo', 'test'], (19,))
+
+    def test_scope_wait_tracks_children_subgroups_zombies_and_unreadable_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cg = pathlib.Path(folder)
+            (cg/'cgroup.procs').write_text('11\n12\n')
+            (cg/'sub').mkdir()
+            (cg/'sub/cgroup.procs').write_text('13\n')
+            with mock.patch.object(turnstile, 'process_table', return_value={11:(1,'S'), 12:(11,'S'), 13:(999,'S')}):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            with mock.patch.object(turnstile, 'process_table', return_value={13:(999,'Z')}):
+                self.assertFalse(turnstile.flatpak_scope_busy(cg, {11,12}))
+            with mock.patch.object(turnstile, 'process_table', return_value={}):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            (cg/'sub/cgroup.procs').write_text('unreadable-number')
+            self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            with mock.patch.object(pathlib.Path, 'read_text', side_effect=OSError('synthetic')):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            with mock.patch.object(turnstile.os, 'walk', side_effect=PermissionError('synthetic subgroup unreadable')):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            with mock.patch.object(turnstile.os, 'walk', return_value=[]):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+            (cg/'sub/cgroup.procs').write_text('')
+            with mock.patch.object(turnstile, 'process_table', side_effect=OSError('synthetic: too many open files')):
+                self.assertTrue(turnstile.flatpak_scope_busy(cg, {11,12}))
+
+    def run_fake_job(self, *, ready_ok=True, socket_ok=True, proxy_dead=False, spawn_error=None, write_error=False, busy=None,
+                     proxy_spawn_error=False, terminate_race=False, proxy_timeout=False, why=None, proxy_dies=False):
+        events=[]
+        proxy=mock.Mock(pid=201)
+        proxy.poll.side_effect=lambda: 1 if (proxy_dead or proxy.terminate.called or proxy.kill.called
+                                             or proxy_dies and 'payload_start' in events) else None
+        proxy.wait.side_effect=[subprocess.TimeoutExpired('synthetic proxy',5),0] if proxy_timeout else None
+        proxy.wait.return_value=0
+        payload=mock.Mock(pid=202)
+        payload.wait.side_effect=lambda: events.append('payload_end') or 7
+        endpoint=mock.Mock()
+        endpoint.recv.return_value=b'x'
+        peer=mock.Mock()
+        peer.fileno.return_value=99
+        def spawn(argv, **kwargs):
+            if argv[0]=='xdg-dbus-proxy':
+                events.append('proxy_start')
+                if proxy_spawn_error:
+                    raise OSError('synthetic proxy spawn failed')
+                return proxy
+            events.append('payload_start')
+            if spawn_error:
+                raise spawn_error
+            return payload
+        def membership(*_args):
+            events.append('membership')
+            answer=False if busy is None else busy.pop(0)
+            if isinstance(answer,Exception):
+                raise answer
+            return answer
+        def terminate():
+            events.append('proxy_stop')
+            if terminate_race:
+                raise ProcessLookupError('synthetic proxy exit race')
+        proxy.terminate.side_effect=terminate
+        with tempfile.TemporaryDirectory() as root:
+            folder=pathlib.Path(root)/'job'
+            with mock.patch.object(turnstile, 'flatpak_folder', return_value=folder), \
+                    mock.patch.object(turnstile, 'cgroup_of', return_value=pathlib.Path('/fake/unit.scope')), \
+                    mock.patch.object(turnstile.socket, 'socketpair', return_value=(endpoint,peer)), \
+                    mock.patch.object(turnstile.select, 'select', return_value=([endpoint] if ready_ok else [],[],[])), \
+                    mock.patch.object(pathlib.Path, 'is_socket', return_value=socket_ok), \
+                    mock.patch.dict(os.environ, {'DBUS_SESSION_BUS_ADDRESS':'unix:path=/fake/bus'}), \
+                    mock.patch.object(turnstile.subprocess, 'Popen', side_effect=spawn) as popen, \
+                    mock.patch.object(turnstile, 'flatpak_scope_busy', side_effect=membership), \
+                    mock.patch.object(turnstile, 'exec_report', return_value=why), \
+                    mock.patch.object(turnstile.time, 'sleep'), contextlib.redirect_stderr(io.StringIO()) as err:
+                with mock.patch.object(turnstile, 'write_json', side_effect=OSError('synthetic')) if write_error else contextlib.nullcontext():
+                    result=turnstile.flatpak_job('unit',['flatpak','run','app'],(47,))
+            self.assertTrue((folder/'proxy.log').is_file())
+            self.assertFalse((folder/'bus').exists())
+            endpoint.close.assert_called_once()
+            self.assertTrue(peer.close.called)
+            if proxy_spawn_error:
+                proxy.wait.assert_not_called()
+            else:
+                proxy.wait.assert_called()
+            return result,events,popen,err.getvalue()
+
+    def test_proxy_ready_before_payload_and_stops_after_every_scoped_process(self):
+        result,events,popen,err=self.run_fake_job(busy=[True,False,False])
+        self.assertEqual(result,7,err)
+        self.assertLess(events.index('proxy_start'),events.index('payload_start'))
+        self.assertLess(events.index('payload_end'),events.index('proxy_stop'))
+        self.assertEqual(events.count('membership'),3)
+        self.assertEqual(popen.call_args_list[0].kwargs['pass_fds'],(99,))
+        self.assertEqual(popen.call_args_list[1].kwargs['pass_fds'][0],47)
+        self.assertEqual(len(popen.call_args_list[1].kwargs['pass_fds']),2)  # and the start's report
+        self.assertIn('--sync-fd',popen.call_args_list[1].args[0])
+
+    def test_unready_dead_or_missing_proxy_socket_never_starts_payload(self):
+        for settings in ({'ready_ok':False},{'socket_ok':False},{'proxy_dead':True},{'write_error':True}):
+            with self.subTest(settings=settings):
+                result,events,_popen,err=self.run_fake_job(**settings)
+                self.assertEqual(result,2)
+                self.assertNotIn('payload_start',events)
+                self.assertIn('refused',err)
+                if not settings.get('proxy_dead'):
+                    self.assertIn('proxy_stop',events)
+
+    def test_a_guard_that_fails_once_the_job_has_started_leaves_the_job_s_own_status(self):
+        result,_events,_popen,err=self.run_fake_job(proxy_dies=True)
+        self.assertEqual(result,7)
+        self.assertIn("the exit status is the job's own",err)
+        self.assertNotIn('refused',err)
+        result,events,_popen,err=self.run_fake_job(busy=[OSError('synthetic'),False])
+        self.assertEqual(result,7)
+        self.assertIn('failed after the job had started (OSError',err)
+        self.assertLess(events.index('payload_end'),events.index('proxy_stop'))
+
+    def test_payload_spawn_failure_still_reaps_only_its_proxy(self):
+        result,events,_popen,err=self.run_fake_job(spawn_error=OSError('synthetic'))
+        self.assertEqual(result,2)
+        self.assertIn('proxy_stop',events)
+        self.assertIn('OSError',err)
+
+    def test_a_command_that_cannot_be_started_is_refused_with_2_once_all_has_ended(self):
+        result,events,_popen,err=self.run_fake_job(why='synthetic: no such file')
+        self.assertEqual(result,2)
+        self.assertIn('cannot be started (synthetic: no such file)',err)
+        self.assertLess(events.index('membership'),events.index('proxy_stop'))
+
+    def test_proxy_spawn_failure_exit_race_and_timeout_close_endpoints(self):
+        result,events,_popen,err=self.run_fake_job(proxy_spawn_error=True)
+        self.assertEqual(result,2)
+        self.assertNotIn('payload_start',events)
+        self.assertIn('OSError',err)
+        for option in ({'terminate_race':True},{'proxy_timeout':True}):
+            with self.subTest(option=option):
+                result,events,_popen,err=self.run_fake_job(**option)
+                self.assertEqual(result,7,err)
+                self.assertIn('proxy_stop',events)
+
+    def test_internal_supervisor_requires_its_scope_and_preserves_existing_folder(self):
+        with mock.patch.object(turnstile, 'cgroup_of', return_value=pathlib.Path('/wrong.scope')), \
+                mock.patch.object(turnstile.subprocess, 'Popen') as spawn, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(turnstile.flatpak_job('unit',['true'],()),2)
+        spawn.assert_not_called()
+        with tempfile.TemporaryDirectory() as root:
+            folder=pathlib.Path(root)/'job'
+            folder.mkdir()
+            (folder/'bus').write_text('another job')
+            with mock.patch.object(turnstile, 'cgroup_of', return_value=pathlib.Path('/unit.scope')), \
+                    mock.patch.object(turnstile, 'flatpak_folder', return_value=folder), \
+                    mock.patch.object(turnstile.subprocess, 'Popen') as spawn, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(turnstile.flatpak_job('unit',['true'],()),2)
+            self.assertEqual((folder/'bus').read_text(),'another job')
+            spawn.assert_not_called()
+
+    def test_undeclared_worker_can_still_launch_nested_cap(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder=pathlib.Path(root)
+            cfg=folder/'config.json'
+            cfg.write_text(json.dumps({'memory_groups':False,'normal_slots':1,'poll_seconds':0.01,'ram_reserve_gib':0}))
+            meminfo=folder/'meminfo'
+            meminfo.write_text('MemAvailable: 50000000 kB\n')
+            env={**os.environ,'TURNSTILE_STATE':str(folder/'state'),'TURNSTILE_CONFIG':str(cfg),'TURNSTILE_MEMINFO':str(meminfo),
+                 'PYTHONDONTWRITEBYTECODE':'1'}
+            nested=[sys.executable,'-B',str(TOOL),'cap','--ram','1','--max','1','--owner','nested-fake','--',
+                    sys.executable,'-I','-c','print("nested cap completed")']
+            done=subprocess.run([sys.executable,'-B',str(TOOL),'worker','--kind','normal','--ram','1','--max','1',
+                                 '--owner','outer-fake','--',*nested],env=env,capture_output=True,text=True,timeout=20)
+            self.assertEqual(done.returncode,0,done.stderr)
+            self.assertEqual(done.stdout.strip(),'nested cap completed')
+            events=[json.loads(line)['event'] for line in (folder/'state/log.jsonl').read_text().splitlines()]
+            self.assertIn('slot_taken',events)
+            self.assertIn('cap_finished',events)
+            self.assertIn('slot_returned',events)
+
+
+def guard_problem() -> str | None:
+    """Why the guard cannot work here (None when it can), as Turnstile finds it with a short state folder, as the live
+    tests use one."""
+    with mock.patch.object(turnstile, "STATE", pathlib.Path(tempfile.gettempdir())), mock.patch.object(turnstile, "LAYER", "linux"):
+        return turnstile.flatpak_problem({}) if groups_work() else "systemd-run --user --scope does not work here"
+
+
+GUARD_PROBLEM = guard_problem()
+
+
+@unittest.skipIf(GUARD_PROBLEM, f"the --flatpak guard does not work here: {GUARD_PROBLEM}")
+class FlatpakGuardLive(unittest.TestCase):
+    """The guard for real, with ordinary commands in place of a Flatpak program: what a Flatpak program would use to
+    leave the job is out of its reach, and the job otherwise runs as it does without the guard."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ts-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cfg = self.tmp / "turnstile.json"
+        cfg.write_text(json.dumps({"normal_slots": 1, "short_slots": 1, "poll_seconds": 0.1, "ram_reserve_gib": 0,
+                                   "swap_cap_gib": 0.25, "memory_margin_mib": 0, "windows": []}))
+        smi = self.tmp / "fake-smi"
+        smi.write_text('#!/bin/sh\ncase "$1" in --query-gpu*) echo "16376, 1000, 12000";; esac\n')
+        smi.chmod(0o755)
+        self.env = {**os.environ, "TURNSTILE_STATE": str(self.tmp / "s"), "TURNSTILE_CONFIG": str(cfg),
+                    "TURNSTILE_SMI": str(smi), "TURNSTILE_LAYER": "linux"}
+        self.runtime = f"/run/user/{os.getuid()}"
+
+    def tool(self, route, *command, flatpak=True):
+        kind = ["--kind", "normal"] if route == "worker" else []
+        return subprocess.run([sys.executable, str(TOOL), route, *kind, *(["--flatpak"] if flatpak else []), "--ram", "0.5",
+                               "--max", "1", "--owner", "live", "--", *command], env=self.env, capture_output=True, text=True,
+                              timeout=60)
+
+    def test_the_job_keeps_its_output_its_status_and_its_memory_group(self):
+        for route in ("cap", "worker"):
+            with self.subTest(route=route):
+                r = self.tool(route, "sh", "-c", "cat /proc/self/cgroup; exit 7")
+                self.assertEqual(r.returncode, 7, r.stderr)
+                self.assertRegex(r.stdout, r"/turnstile-(cap|normal)-[0-9-]+\.scope\n$")
+
+    def test_a_command_that_is_found_but_cannot_be_started_is_refused_with_2_as_without_the_guard(self):
+        for name, text in (("no-head", "echo ran\n"), ("bad-head", "#!/no/such/interpreter\n")):
+            path = self.tmp / name
+            path.write_text(text)
+            path.chmod(0o755)
+            for flatpak in (True, False):
+                with self.subTest(name=name, flatpak=flatpak):
+                    r = self.tool("cap", str(path), flatpak=flatpak)
+                    self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                    self.assertIn("the job's command cannot be started", r.stderr)
+
+    def test_the_user_manager_is_out_of_reach_only_with_the_guard(self):
+        probe = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"]
+        self.assertEqual(self.tool("cap", *probe, flatpak=False).returncode, 0)  # what the guard closes works without it
+        self.assertNotEqual(self.tool("cap", *probe).returncode, 0)
+        r = self.tool("cap", "ls", "-A", f"{self.runtime}/systemd")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    @unittest.skipUnless(shutil.which("busctl"), "needs busctl")
+    def test_the_bus_answers_for_itself_and_for_no_other_service(self):
+        ping = ["org.freedesktop.DBus.Peer", "Ping"]
+        own = ["busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId"]
+        self.assertEqual(self.tool("cap", *own).returncode, 0)
+        manager = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", *ping]
+        self.assertEqual(self.tool("cap", *manager, flatpak=False).returncode, 0)
+        self.assertNotEqual(self.tool("cap", *manager).returncode, 0)
+
+    def test_the_checks_before_the_wait_run_no_program_found_on_the_path(self):
+        marker, strange = self.tmp / "marker", self.tmp / "bin" / "true"
+        strange.parent.mkdir()
+        strange.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(str(marker))}\n")
+        strange.chmod(0o755)
+        self.env["PATH"] = f"{strange.parent}{os.pathsep}{os.environ['PATH']}"
+        r = self.tool("cap", "true")  # the job's own command: it runs once, as the job
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(marker.read_text(), "ran\n")
+
+    def test_a_job_whose_bus_ends_early_keeps_its_own_status(self):
+        p = subprocess.Popen([sys.executable, str(TOOL), "cap", "--flatpak", "--ram", "0.5", "--max", "1", "--owner", "live", "--",
+                              "sh", "-c", "echo up; sleep 1; exit 7"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline(), "up\n")
+        guard = json.loads(next((self.tmp / "s" / "flatpak").glob("*/guard.json")).read_text())
+        os.kill(guard["proxy_pid"], signal.SIGKILL)
+        _out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7, err)
+        self.assertIn("the exit status is the job's own", err)
+
+    def test_a_grant_stays_taken_while_a_process_of_the_job_outlives_the_guard(self):
+        """For each grant, the GPU and a worker slot: a process of the job that ignores SIGTERM and has closed every
+        descriptor it inherited outlives Turnstile, the supervisor and bubblewrap, all killed at once, or a stop signal to
+        the whole job, which ends the supervisor, the proxy and bubblewrap. The next job starts only once it has ended."""
+        payload = ("import os, pathlib, signal, sys, time\nplace = pathlib.Path(sys.argv[1])\n"
+                   "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nos.closerange(3, 4096)\n"
+                   "(place / 'new').write_text(str(os.getpid()))\nos.rename(place / 'new', place / 'alive')\n"
+                   "end = time.monotonic() + 40\nwhile not (place / 'finish').exists() and time.monotonic() < end:\n"
+                   "    time.sleep(0.02)\n(place / 'ended').touch()\n")
+        routes = {"gpu": (["run", "--class", "other", "--mem", "1"], "the GPU is still in use by live's job", "the GPU is running another job"),
+                  "slot": (["worker", "--kind", "normal"], "all 1 normal slots in use", "all 1 normal slots in use")}
+
+        def start(route, *command, **options):
+            return subprocess.Popen([sys.executable, str(TOOL), *route[:1], *options.pop("flags", ()), *route[1:], "--ram", "0.5", "--max",
+                                     "1", "--owner", "live", "--", *command], env=self.env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, **options)
+
+        def until(what, seconds=20):
+            end = time.monotonic() + seconds
+            while not what() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue(what())
+
+        for grant, (route, *reasons) in routes.items():
+            for how in ("killed", "stopped"):
+                with self.subTest(grant=grant, how=how):
+                    place = self.tmp / f"{grant}-{how}"
+                    place.mkdir()
+                    first = start(route, sys.executable, "-c", payload, str(place), flags=["--flatpak"])
+                    second = None
+                    try:
+                        until((place / "alive").exists)
+                        pid = int((place / "alive").read_text())
+                        group = turnstile.cgroup_of(pid)
+                        self.assertRegex(group.name, r"^turnstile-(gpu|normal)-[0-9-]+\.scope$")
+                        # Beside the job: at least the supervisor, the proxy and bubblewrap.
+                        guards = [int(x) for x in (group / "cgroup.procs").read_text().split() if int(x) != pid]
+                        self.assertGreaterEqual(len(guards), 3)
+                        if how == "killed":
+                            for other in (first.pid, *guards):
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.kill(other, signal.SIGKILL)
+                            first.wait(timeout=20)
+                        else:
+                            first.send_signal(signal.SIGTERM)
+                        until(lambda: (group / "cgroup.procs").read_text().split() == [str(pid)])
+                        second = start(route, "sh", "-c", f'test -e "{place}/ended" && : > "{place}/next"')
+                        self.assertTrue(any(reason in (line := second.stderr.readline()) for reason in reasons), line)
+                        time.sleep(0.5)
+                        self.assertIsNone(second.poll())
+                        (place / "finish").touch()
+                        self.assertEqual(second.wait(timeout=30), 0)  # it found the earlier job ended
+                        self.assertTrue((place / "next").exists())
+                        if how == "stopped":  # the status is the signal's, though the job ignored it: the README says so
+                            self.assertEqual(first.wait(timeout=20), 143)
+                    finally:
+                        (place / "finish").touch()
+                        for p in (first, second):
+                            if p is not None:
+                                with contextlib.suppress(subprocess.TimeoutExpired):
+                                    p.wait(timeout=20)
+                                p.kill()
+                                p.wait()
+                                p.stderr.close()
+
+    def test_the_guard_waits_for_a_process_left_behind_and_leaves_its_log(self):
+        done = self.tmp / "done"
+        r = self.tool("worker", "sh", "-c", f"(sleep 1; echo x > {shlex.quote(str(done))}) >/dev/null 2>&1 & exit 0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(done.exists())
+        left = sorted(p.name for p in (self.tmp / "s" / "flatpak").glob("*/*"))
+        self.assertEqual(left, ["guard.json", "proxy.log"])
+
+
 class FirstReadExecStep(unittest.TestCase):
     """F03 of the first read, its code part, with memory groups on, against a fake systemd-run that starts the command
     as the real one does with --scope (in its own process, with the descriptors it was given) and a fake systemctl that
@@ -919,7 +1724,7 @@ class FirstReadExecStep(unittest.TestCase):
         fakes.mkdir()
         (fakes / "systemd-run").write_text(
             '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\n'
-            'if [ -n "$FAKE_SCOPE_FAILS" ] && [ "$1" != true ]; then echo "Failed to start transient scope unit" >&2; exit 1; fi\n'
+            'if [ -n "$FAKE_SCOPE_FAILS" ] && [ -n "$5" ]; then echo "Failed to start transient scope unit" >&2; exit 1; fi\n'
             'exec "$@"\n')
         (fakes / "systemctl").write_text('#!/bin/sh\ncase "$2" in is-active) echo inactive; exit 3;; show) echo success;; esac\n')
         for f in fakes.iterdir():
@@ -947,6 +1752,15 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertIn(repr(str(broken)), r.stderr)  # the command it could not start
         self.assertNotIn("memory group", r.stderr)  # the exec's own failure, not systemd-run's
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_check_before_the_wait_runs_no_program_found_on_the_path(self):
+        """Fails on the versions before 22 December 2026: the check ran whatever stood first on the PATH as "true"."""
+        marker, strange = self.tmp / "marker", self.tmp / "bin" / "true"
+        strange.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(str(marker))}\n")
+        strange.chmod(0o755)
+        r = self.cap("true")  # the job's own command: it runs once, as the job
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(marker.read_text(), "ran\n")
 
     def test_F03_a_job_whose_memory_group_cannot_be_started_is_refused_with_2(self):
         marker = self.tmp / "ran"

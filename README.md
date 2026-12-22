@@ -9,9 +9,11 @@ then adapt the rules or use one of the tools under "Alternatives".
 ## Behaviour
 
 - **One GPU job at a time** (`run`): a new GPU job waits while any process of the running one lives, also after
-  Turnstile itself has been killed (within the limits below). The owner's hold stops new starts. Then scheduled jobs in a reserved window, then jobs
+  Turnstile itself has been killed (within the limits below). The owner's hold stops new starts. Then scheduled jobs in
+  a reserved window, then jobs
   for a project listed in `registry.json` (with `--project` and `--task`), then everything else, first come, first served
-  within each class. A job starts only when its declared GPU memory (from `nvidia-smi`, plus a margin) is free and its RAM
+  within each class. A job starts only when its declared GPU memory (from `nvidia-smi`, plus a margin) is free and its
+  RAM
   cap fits beside a reserve. A running job is never pre-empted; a job past its declared maximum is reported, not stopped.
   The grant is released only once the job's processes have ended, also when something fails after the job has started
   and when Turnstile itself is killed: Turnstile follows them through the job's memory group, or without one through
@@ -32,7 +34,8 @@ then adapt the rules or use one of the tools under "Alternatives".
   `-X cpu_count` do not change, and a job is refused when it cannot be read. A test reads the cap and
   the limit back from the job's memory group where user scopes work. systemd documents that
   with `OOMPolicy=kill` the rest of a unit is stopped when the kernel's out-of-memory killer stops one of its
-  processes; the live test of that is opt-in (see Tests). A memory group whose state cannot be read counts as still running. `cap` gives a heavy job that
+  processes; the live test of that is opt-in (see Tests). A memory group whose state cannot be read counts as still
+  running. `cap` gives a heavy job that
   needs no GPU the same memory group. The job starts through a small exec step inside its scope, a Python interpreter
   that then gives way to the job; until it does, its own memory (about 4 MB on Linux with Python 3.15.2) counts
   towards the cap and the peak, as the internal step's does on Windows. A file with no `#!` line is refused with 2, as
@@ -48,6 +51,17 @@ then adapt the rules or use one of the tools under "Alternatives".
 - **Status** (`status`) shows the hold, the running job, the queue, windows, GPU memory and GPU users outside Turnstile,
   available RAM, capped jobs and slots. It only reads: it changes and removes nothing, so running it never affects a
   grant.
+- **A waiting job says why it waits,** on its own terminal and in `status`: a GPU job in the queue, a capped job or a
+  worker under "Waiting without GPU", each with its memory cap and whether that cap is the settings' default. So a job
+  that waits for memory because it named no cap can be told from one that waits its turn. `status` shows the last reason
+  the job could record, in a file of its own in the state folder (`waiting/`): its owner, cap, times and reason, not its
+  command. The file is removed when the job starts or is interrupted. `status` leaves out one whose job has gone or has
+  started; the next job that begins to wait removes those whose job has gone. A record that cannot be written leaves the
+  wait as it is and is tried again.
+- **Flatpak programs** (`--flatpak`, Linux only). `flatpak run` asks the user's systemd for a memory group of its own
+  for the program it starts, so the program leaves the job's group: the job's caps do not hold it, and Turnstile does
+  not wait for it. A job that starts a Flatpak program, itself or through a script, is declared with `--flatpak`; the
+  program then stays in the job's group. See "Flatpak programs" below.
 
 ## Windows and macOS
 
@@ -66,20 +80,24 @@ code on every system.
 | Reserved units | systemd user units | Task Scheduler tasks, by name (`Get-ScheduledTask`) | launchd labels (`launchctl list LABEL`) |
 | GPU memory | `nvidia-smi` | `nvidia-smi` | none: a GPU job's `--mem` counts towards its RAM |
 | Overrun notice | `notify-send` | a log line | `osascript` |
+| Flatpak programs (`--flatpak`) | kept in the job's scope | refused | refused |
 | State | `~/.local/state/turnstile` | `%LOCALAPPDATA%\turnstile` | `~/.local/state/turnstile` |
-| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last on 18 November 2026, the version before this one (below) | **tested on GitHub's runners only**, last on 18 November 2026, the version before this one (below) |
+| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last on 18 November 2026, two versions before this one (below) | **tested on GitHub's runners only**, last on 18 November 2026, two versions before this one (below) |
 
 "Tested on GitHub's runners only": `tests/test_platforms.py` and the self-test passed on GitHub's hosted runners on
 12 November 2026, under Python 3.12.10 and 3.14.10: Windows on Microsoft Windows Server 2025 (10.0.26100) with 2
 threads, and macOS 26.7.2 on Apple silicon with 5 threads. That was the version before the fixes of the review below.
 The fixes passed the same tests and the self-test on GitHub's hosted Windows and macOS runners on 13 November 2026,
 under Python 3.12 and 3.14. The code changed since, for the faults the reads of 16, 17 and 18 November found (below),
-and the version before this one ran there on 18 November 2026. On Windows, under Python 3.12 and 3.14, 123 of its 196
+and the version of 18 November 2026, two before this one, ran there that day. On Windows, under Python 3.12 and 3.14,
+123 of its 196
 platform tests passed, 71 were skipped and the self-test passed, but two tests of the first read's F07 failed, each with
 an error in its cleanup, as their class borrowed the test parts of the macOS layer without that layer's skip on Windows.
 On macOS, under Python 3.12, 179 of the 196 passed, 17 were skipped and the self-test passed; under Python 3.14 no
-runner took the job. This version adds the skip, and a test that fails when a class takes another class's test parts
-without that class's skips, in the ways the test reads (see Tests); it has not run there yet. The review's fixes to the
+runner took the job. The version after it adds the skip, and a test that fails when a class takes another class's test
+parts without that class's skips, in the ways the test reads (see Tests). Neither that version nor this one has run
+there yet: what this one adds (below) has been tested on Linux only, the waiting records also on the macOS layer there.
+The review's fixes to the
 Windows layer (the `SolRead` classes) are tested against a fake `kernel32`, and its fixes to the side of Turnstile that
 starts the internal step on the macOS layer only, against a fake step. Of the later changes' Windows tests, the third
 and fourth reads' (`ThirdReadWindows`, `FourthReadWindows`) and the first read's test of the thread count use the fake
@@ -146,10 +164,45 @@ What cannot be equal:
   be read, and on Windows while a handle to an ended process still keeps it in the job's count.
 - **Everywhere:** half the threads' time is not half the work where cores differ (performance and efficiency cores).
 
+## Flatpak programs
+
+```text
+python3 turnstile.py cap --flatpak --ram 8 --max 30 --owner carol -- flatpak run org.example.Renderer in.file out.file
+```
+
+With `--flatpak` the job's memory group holds three things: a small supervisor, a filtered session bus
+(`xdg-dbus-proxy`) and the job, which `bwrap` starts with that bus in place of the session bus and with the user
+manager's private socket folder hidden. `flatpak run` then finds no systemd to ask, and starts its program where it is.
+
+- **What the job reaches on the session bus:** the keyring, by a list of named calls (`FLATPAK_BUS_RULES` in
+  `turnstile.py`), and the bus itself. Nothing else: no portal (so no file chooser, no opening of links, no
+  `flatpak-spawn`), no notifications, no systemd. A program that needs one of them fails there, or does without.
+- **The keyring calls read and write.** They search, unlock and read secrets, and they create and change them
+  (`CreateCollection`, `CreateItem`, `SetSecret`), as a program that signs in may keep its token there. Turnstile does
+  not limit which entries; that is the keyring's own matter. The calls have not been tried with a real keyring.
+- **What stays the same:** files, devices, the network, the caps, the GPU lock and the slots, the refusal with 2 of a
+  command that cannot be started, and the status Turnstile returns for the job. One exception: after a stop signal to the whole job
+  the status is the signal's (143 for SIGTERM), also when the job handles the signal, as it ends the guard's own
+  processes too.
+- **When the guard cannot be made** nothing of the job runs, and it is refused with 2. What can be checked is checked
+  before the wait: Windows and macOS, memory groups off, no `bwrap` or `xdg-dbus-proxy`, no standard session bus
+  (`unix:path=/run/user/UID/bus`), a state folder whose path is too long for a socket. A fault that shows only when the
+  guard starts, such as a folder that cannot be made or a bus that does not become ready, refuses the job then, after
+  its wait.
+- **When the bus ends while the job runs,** the job goes on without the keyring. Turnstile says so once the job has
+  ended, and the status stays the job's own.
+- **What it leaves:** a folder for each such job in the state folder (`flatpak/`), with the rules that were in force and
+  the proxy's log, which says which messages went where and can hold names the job asked the bus about. Turnstile does
+  not remove these folders; it removes the socket in them when the job ends, where it can.
+- **What it is not:** a protection against a program that sets out to leave the job. It does not reach a Flatpak program
+  that was already running: starting a second window of one can hand the work to the first, outside the job. It does
+  nothing for a job started without `--flatpak`, and Turnstile cannot start another job from inside it.
+
 ## Requirements
 
 - Linux with a systemd user manager, and systemd 253 or newer for `OOMPolicy=` on scopes. Or set `memory_groups` to
-  `false`: jobs then have no memory caps and no processor limit. Turnstile adopts the processes a job leaves behind (Linux
+  `false`: jobs then have no memory caps and no processor limit. Turnstile adopts the processes a job leaves behind
+  (Linux
   `PR_SET_CHILD_SUBREAPER`) and starts each job in a session of its own, so it waits for all of them before it lets the
   GPU or a slot go, and if Turnstile itself is killed the grant stays taken while any process of that session lives. A
   job started this way has no controlling terminal.
@@ -158,9 +211,38 @@ What cannot be equal:
 - Python 3, standard library only.
 - `nvidia-smi` for GPU jobs on Linux and Windows; Turnstile reads the first GPU only. `notify-send` (Linux) is used for
   overrun notices when present.
+- For `--flatpak` only: `bwrap` (bubblewrap) and `xdg-dbus-proxy` on the `PATH`. Flatpak uses both itself, but a system
+  can keep its copies in Flatpak's own folder; then install the two packages.
 
-On Linux the tests passed under Python 3.15.2, 3.14.8 and 3.12.13 with systemd 262, apart from the out-of-memory
-test, which was not run. Windows and macOS: see above.
+On Linux with systemd 262, on 22 December 2026, under each of Python 3.15.3, 3.14.8 and 3.12.13: of the 154 tests of
+`tests/test_turnstile.py` 153 ran and passed and one was skipped, the opt-in out-of-memory test; of the 200 of
+`tests/test_platforms.py` 196 ran and passed and four were skipped, which need Windows or macOS. The self-test passed
+under Python 3.14.8. Windows and macOS: see above.
+
+## First run
+
+1. `python3 turnstile.py selftest` checks the caps on your machine with small jobs of its own, in about half a minute.
+   Its first check fills a capped job with 256 MiB on purpose. On Linux the kernel then stops that job, and your desktop
+   may show a notice that a program was closed because memory ran out. The check's cap reaches its own job only: a notice
+   that names another program is about something else.
+2. Fit the settings to your memory, in a copy: copy `turnstile.json`, change the copy, and set `TURNSTILE_CONFIG` to its
+   path wherever jobs are started, as a start without it uses the shipped file. (The tests check the shipped file, so
+   leave that one as it is.) A job starts only when its cap and the reserve are free together. The shipped caps (8 GiB)
+   and reserve (12 GiB) ask for 20 GiB available, which suits a machine with 32 GiB or more. With 16 GiB, try
+   `"ram_reserve_gib": 3` and 4 for `job_ram_gib` and `worker_ram_gib`, which ask for 7. A job that asks for more than the
+   machine can ever free waits for ever: its message gives what it needs and what is available, not that it can never
+   fit. On macOS a GPU job's `--mem` counts with its cap.
+3. Run a first small job, and look at the state:
+
+   ```text
+   python3 turnstile.py cap --ram 1 --max 1 --owner me -- python3 -c "print('hello')"
+   python3 turnstile.py status
+   ```
+
+   On Windows write `py` or `python`, whichever starts Python there, in place of each `python3`. `echo` is no program of
+   its own there, so it cannot be the job.
+4. If you use the research class, put your projects in a copy of `registry.json` and set `TURNSTILE_REGISTRY` to its
+   path. Tell your agents to start heavy work through Turnstile: it binds only what is started through it.
 
 ## Use
 
@@ -188,13 +270,19 @@ the job left behind, after the job's own process has ended, the job's own status
 say the cap was reached); on macOS when the sampled cap was passed or the job's use could not be read; on Windows only
 when Windows reported the cap, which Windows does not guarantee. 2 for a refused request (a command that cannot be
 found or is not executable included, and one that fails to start, on every layer and with memory groups on or off),
-130 when interrupted while waiting.
+130 when interrupted while waiting. With `--flatpak` a signal to the whole job gives the signal's number also when the
+job handles it (see "Flatpak programs").
 
 ## Settings (`turnstile.json`)
 
 Slot counts, the short-run limit, the time a short run has to stop at its deadline (`stop_grace_seconds`, 30 by default),
-the polling interval, the GPU memory margin, memory groups on or off, default RAM caps, the largest cap a job may ask for,
-the RAM kept in reserve and the swap cap. The `windows` list starts empty. A window looks like this (local times; the
+the polling interval, the GPU memory margin, memory groups on or off, default RAM caps, the largest cap a job may ask
+for,
+the RAM kept in reserve and the swap cap. A job that gives no `--ram` is capped at `job_ram_gib` and a worker at
+`worker_ram_gib`, both 8 GiB, also where the settings file lacks them. Until December 2026 `job_ram_gib` was 24, so a job
+that named no cap waited for ever on a machine with less than 36 GiB (the cap and the reserve of 12), and a file that
+lacked either setting gave 24 too. The `windows` list
+starts empty. A window looks like this (local times; the
 units are systemd user services whose running state also keeps the window shut, Task Scheduler task names on Windows
 and launchd labels on macOS):
 
@@ -208,8 +296,8 @@ and launchd labels on macOS):
 ## Registry (`registry.json`)
 
 The research class needs `--project` naming a project in `registry.json` whose lane is not `support` and whose status is
-not `closed`, and `--task` saying which task puts the job in that project's scope. Replace the two example projects with
-your own, or point `TURNSTILE_REGISTRY` at another file.
+not `closed`, and `--task` saying which task puts the job in that project's scope. The shipped file has two example
+projects, which the tests expect there: put your own in a copy and point `TURNSTILE_REGISTRY` at it.
 
 ## Limits
 
@@ -224,8 +312,9 @@ your own, or point `TURNSTILE_REGISTRY` at another file.
 - Turnstile follows a job through its memory group, or with memory groups off through its process tree and its session.
   A process the job has another service start (D-Bus activation, or `systemd-run` without `--scope`) is outside all of
   these. With memory groups on, one moved into a scope of its own (`systemd-run --scope`) leaves the job's memory group;
-  with them off it stays in the process tree and the session. One that starts a session of its own (`setsid`) leaves
-  the session once Turnstile has gone. Turnstile does not wait for processes outside what it follows. The tests do not
+  with them off it stays in the process tree and the session. A Flatpak program does so by itself, unless the job is
+  declared with `--flatpak`. One that starts a session of its own (`setsid`) leaves the session once Turnstile has
+  gone. Turnstile does not wait for processes outside what it follows. The tests do not
   exercise these ways of leaving what Turnstile follows.
 - A job's session is known by its id, which the system gives to no new process while the session has processes. A
   record left after its job has ended can name an id the system has since given again. Turnstile tells that from the
@@ -234,6 +323,8 @@ your own, or point `TURNSTILE_REGISTRY` at another file.
   which changes nothing for a process that is not stopped but continues one its owner had stopped on purpose. Nor are
   the two told apart when the start of either process cannot be read: the session then keeps the grant taken while it
   lives too, but on macOS, once Turnstile has waited for the internal step, it sends that session no signal.
+- On Linux with memory groups on, a job whose Turnstile is killed in the job's first moment, before its start step has
+  reported, may not run at all. When this was tried, nothing of the job was left and the next one started.
 - With memory groups off, if Turnstile cannot write a job's record after starting it and is then killed, the grant is
   held only through the lock descriptor the job inherited: by every process of the job that still has it open (the
   job's own process, and the processes it starts unless they close it). A process that has closed it does not hold the
@@ -269,10 +360,15 @@ preferred to a scheduler.
 python3 -m unittest discover -s tests
 ```
 
-`tests/test_turnstile.py` (Linux): 89 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
-`systemd-run` for the exec step in a memory group (the `FirstReadExecStep` class), and temporary state. The memory-group tests need `systemd-run --user --scope` and are skipped where it does not work. One
+`tests/test_turnstile.py` (Linux): 154 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
+`systemd-run` for the exec step in a memory group (the `FirstReadExecStep` class), and temporary state. The `--flatpak`
+guard is tested against fakes (`FlatpakGuard`) and, where it works, for real with ordinary commands (`FlatpakGuardLive`),
+among them that the GPU and a worker slot stay taken while a process of the job outlives Turnstile and the guard;
+no test starts a Flatpak program or uses a keyring. The memory-group tests need `systemd-run --user --scope` and are skipped where it
+does not work. One
 test deliberately triggers the out-of-memory killer on a capped job and runs only when `TURNSTILE_LIVE_OOM_TEST=1` is
-set.
+set. The desktop may show a notice that a program was closed because memory ran out, as it may for the first check of
+the self-test, which always runs there.
 
 `tests/test_platforms.py` (every system): the code's portability (the `Static` class: no Linux-only name outside the
 Linux layer, no machine-sized Windows types, the module imported as Windows and as macOS, a layer the system cannot run
@@ -284,7 +380,9 @@ classes); the tests for the faults the reads of 16, 17 and 18 November 2026 foun
 tests of its F03 are in `tests/test_turnstile.py`, its F07 (1) strengthened the `SolReadSessionLayer` test of N3, and
 its F07 (2), the self-test's processor check, is tested in `ThirdReadSelftest`); a test for the fault the run on
 GitHub's Windows runners of 18 November 2026 found in the tests (the `PlatformRunGuards` class, whose reach is given
-below); and, on Windows and macOS themselves, their real readers. On Windows and macOS run it alone, as the Linux tests
+below); on every system, that a waiting job says why in `status` (`WaitingRecords`), and that `--flatpak` is refused
+off the Linux layer (`FlatpakElsewhere`); and, on Windows and macOS themselves, their real readers. On Windows and
+macOS run it alone, as the Linux tests
 need Linux:
 
 ```text
@@ -306,7 +404,36 @@ the same in other words or stands where it does not read: as `skipUnless(not WIN
 on each test method or in a base class. It also fails if its search no longer finds `FirstReadRecovery`, the class that
 failed on Windows, so that a search that finds nothing cannot pass.
 
+## Changes in the version of 22 December 2026
+
+- A waiting job says why it waits in `status`, not only on its own terminal.
+- A job that names no memory cap gets 8 GiB, not 24. **If your jobs relied on the old default, set `job_ram_gib` to 24 or
+  give `--ram`:** a job that outgrows its cap is stopped. The same change reaches workers whose settings file has no
+  `worker_ram_gib`: they had 24 and now get 8, so **set `worker_ram_gib` to 24 there** if they need it.
+- `status` prints more: the memory cap and the reason after each queued GPU job, and a new part, "Waiting without GPU".
+  A program that reads its output by line number may need a change.
+- The check of the memory groups before a job waits no longer runs a program called `true` from the `PATH`, but Python
+  itself.
+- `--flatpak` keeps a Flatpak program in its job's memory group (Linux).
+- The README has a section for the first run, with settings for a smaller machine.
+- One class of the platform tests carries the skip it lacked on Windows (see "Windows and macOS"), and two of the Linux
+  tests no longer kill Turnstile before the job they watch has begun, which made one fail once on a busy machine.
+
+A GPU job's reason has a record of its own and is not written into its queue ticket, because on Windows replacing a file
+can make another job's read of it fail for a moment, and the order of the queue rests on the tickets.
+
 ## Review status
+
+**The parts new in this version have had one independent read, of their text; what was changed after it has had none.**
+On 22 December 2026 an OpenAI GPT-6.3-Astra model read the change from the version before, with the maker's own account
+of the tests. It ran nothing, and it did not have the rest of the program, the tests' logs, a keyring, Windows or macOS.
+It found no way for two jobs to hold the GPU at once, and fifteen things to change, eleven of them before release. The
+weightiest: a check ran whatever program called `true` stood first on the `PATH`, before the job's turn and outside its
+caps; a fault in a waiting record could end the wait, or through a linked folder cost a job its ticket; and when the
+guard's bus ended early, 2 took the place of the job's own status. All fifteen have led to a change here. One is
+met in part: after a stop signal a job with `--flatpak` still loses its own status (see "Flatpak programs").
+
+What follows is the account of the versions before this one.
 
 An OpenAI GPT-6 model reviewed this code independently in October 2026, and a GPT-6.1 model re-checked it three times.
 The review and the first two re-checks found defects; the third found the remaining defects fixed and no new ones.
@@ -332,7 +459,7 @@ read found the code changes as described, and the wording short in two places: a
 three passing tests without naming them, and the sentence here that said each finding of the six reads was in
 `OPEN_FINDINGS.md`, which holds only those still open. The version after that read changed only wording: those two
 places, the other notes that did not name their passing tests, and the account of the reads here and in
-`OPEN_FINDINGS.md`. This version keeps `turnstile.py` as the seventh read saw it and adds the skip and the test
+`OPEN_FINDINGS.md`. The version after it keeps `turnstile.py` as the seventh read saw it and adds the skip and the test
 described above, after the run on GitHub's runners of 18 November 2026, the tests' first there since 13 November. The
 same model read that change independently on the same day. That eighth read found the skip and the test as described; it
 found the test reading fewer ways of taking another class's parts, and of writing or placing a skip, than these words
@@ -340,7 +467,7 @@ then said, among them parts taken inside a method, as some of the tests already 
 whose skips are right or when `FirstReadRecovery` takes its parts another way, the run of 18 November called the tests'
 first, and the table's row on testing giving that run's date without saying whose run it was; and, in code older than
 the change, a message that names the system and not the layer asked for when `TURNSTILE_LAYER` names a layer the system
-cannot run. After that read, this version changes those words, here, in `OPEN_FINDINGS.md` and in the test file's
+cannot run. After that read, the same version changes those words, here, in `OPEN_FINDINGS.md` and in the test file's
 docstrings, and no line of code. On 19 November 2026 the same model read those words, the test's code and the answers
 given to that read's F02 and F03, in a reply of its own, and agreed with those answers in part. It found two things
 more: that this account of the eighth read said less than that read had found; and that a check kept outside this
@@ -353,14 +480,15 @@ words, the four points of that reply that the answers to it held only in part: i
 them, the note on F03 in `OPEN_FINDINGS.md` true, and the other words it read true in part. The version after that read
 changes its words where it found them short; those words have had no independent read. `OPEN_FINDINGS.md` holds each
 finding of the eight reads it lists that is still open, in its reader's words with the kind and the rating its reader
-gave it, and the gap the fifth read found among the limits of its read, which it did not rate; with each, what this
-version changes for it. The reply of 19 November and the read of 20 November are not among those eight. A finding leaves
+gave it, and the gap the fifth read found among the limits of its read, which it did not rate; with each, what the
+version of November changed for it. The reply of 19 November and the read of 20 November are not among those eight. A
+finding leaves
 it once a read of this code finds its change as described, as the sixth read's gap did on the seventh read; each one
 still there stays open until such a read has checked it.
 
 ## AI assistance
 
-Written with AI assistance (Anthropic Claude Opus 5.5 in Claude Code) under the author's direction.
+Written with AI assistance (Anthropic Claude Opus 5.5 and Claude Opus 5.6 in Claude Code) under the author's direction.
 
 ## Licence
 

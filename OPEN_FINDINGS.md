@@ -5,8 +5,14 @@ with the kind and the rating that reader gave it, and the gap the fifth read fou
 it did not rate. The note after each says what the later versions change for it and which tests show it. Most of those
 tests fail on the version their read saw; each one that passed there says so in its docstring or in its class's, and the
 note to its finding names it (the `FourthReadCoverage` and `FifthReadCoverage` tests, for lines that no mutant changed,
-belong to no finding). The seventh read checked the code of the version two before this one. The version after that read
-changed only wording. This version keeps `turnstile.py` as that read saw it and adds a skip and a test to
+belong to no finding).
+
+"This version" in the notes below is the last version of November 2026, for which they were written. The version of 22
+December 2026 adds parts to `turnstile.py` (the README lists them) and closes no finding here; the tests the notes name
+still pass with it.
+
+The seventh read checked the code of the version two before the last of November. The version after that read
+changed only wording. The last version of November keeps `turnstile.py` as that read saw it and adds a skip and a test to
 `tests/test_platforms.py`, after the run on GitHub's runners of 18 November 2026, the tests' first there since 13
 November (the README describes both). The eighth read checked that change. On 19 November 2026 the same model read the
 words then written on that read's findings, the test's code and the answers given to its F02 and F03, in a reply of its

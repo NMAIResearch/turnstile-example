@@ -24,7 +24,8 @@ the gap the sixth read found in a note (each class names its read and faults). M
 each one that passed there (it guards what that version already did, or closes a gap in its tests) says so in its
 docstring or in its class's, and so does each one that errors there, with why. The PlatformRunGuards class holds the
 test for the fault that the run on GitHub's Windows runners of 18 November 2026 found in these tests: a class that took
-another class's test parts without its skips.
+another class's test parts without its skips. The WaitingRecords class: on every system a waiting job says why in
+status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -96,6 +98,9 @@ class Static(unittest.TestCase):
         "systemd-run": {"grouped", "groups_problem"},
         "systemctl": {"scope_result", "scope_state", "signal_job", "<module>"},
         "prctl": {"adopt_orphans"},
+        "bwrap": {"flatpak_wrap", "flatpak_problem", "flatpak_job"},
+        "xdg-dbus-proxy": {"flatpak_problem", "flatpak_proxy_command"},
+        "/run/user": {"flatpak_wrap", "flatpak_problem"},
     }
 
     def test_no_linux_only_name_outside_the_linux_layer(self):
@@ -3396,6 +3401,79 @@ class SixthReadWording(unittest.TestCase):
                       self.readme)
         self.assertIn("A capped job holds no grant; `status` lists one whose record names such a group or job object "
                       "among the capped jobs, as one that still runs.", self.readme)
+
+
+class WaitingRecords(unittest.TestCase):
+    """Every system: a job that waits says why in status, through a record of its own, and the record goes with it. On
+    Linux this runs the system's own layer and the macOS layer."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cfg = self.tmp / "turnstile.json"  # a reserve no machine has, so every job waits
+        cfg.write_text(json.dumps({"normal_slots": 1, "poll_seconds": 0.1, "ram_reserve_gib": 10 ** 6, "job_ram_gib": 1,
+                                   "worker_ram_gib": 1, "memory_groups": False, "windows": []}))
+        self.env = {**os.environ, "TURNSTILE_STATE": str(self.tmp / "state"), "TURNSTILE_CONFIG": str(cfg)}
+
+    def test_status_names_why_a_job_waits_and_leaves_it_out_once_it_has_gone(self):
+        for layer in ("", "session") if LINUX else ("",):
+            env = {**self.env, "TURNSTILE_LAYER": layer, "TURNSTILE_STATE": str(self.tmp / f"state{layer}")}
+
+            def status():
+                return subprocess.run([sys.executable, str(TOOL), "status"], env=env, capture_output=True, text=True, timeout=120)
+
+            with self.subTest(layer=layer):
+                jobs = [subprocess.Popen([sys.executable, str(TOOL), *route, "--max", "1", "--owner", "w", "--", sys.executable,
+                                          "-c", "'a word of the command'"], env=env, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+                        for route in (["cap"], ["worker", "--kind", "normal"])]
+                try:
+                    end = time.monotonic() + 60
+                    while "Waiting without GPU: 2" not in (out := status().stdout) and time.monotonic() < end:
+                        time.sleep(0.2)
+                    self.assertIn("w (cap), 1.0 min", out)
+                    self.assertIn("w (worker, normal), 1.0 min", out)
+                    self.assertEqual(out.count("RAM cap 1 GiB (settings default); waiting: needs 1 GiB of RAM beside a "
+                                               "1e+06 GiB reserve"), 2)
+                    records = [p.read_text(encoding="utf-8") for p in (self.tmp / f"state{layer}" / "waiting").glob("*.wait")]
+                    self.assertEqual(len(records), 2)
+                    self.assertNotIn("a word of the command", "".join(records))  # it may hold a secret
+                finally:
+                    for p in jobs:
+                        p.terminate()
+                        p.wait()
+                self.assertIn("Waiting without GPU: 0", status().stdout)
+                if not WINDOWS:  # there terminate() ends the launcher at once, and the next job that waits clears its record
+                    self.assertEqual([p.returncode for p in jobs], [130, 130])
+                    self.assertEqual(list((self.tmp / f"state{layer}" / "waiting").glob("*.wait")), [])
+
+
+class FlatpakElsewhere(unittest.TestCase):
+    """--flatpak needs systemd's scopes: on every other layer it is refused in plain words before the job is queued,
+    waits or takes a slot, and the supervisor refuses to run."""
+
+    def test_flatpak_is_refused_before_any_wait_off_the_linux_layer(self):
+        for layer in ("session", "windows", "none"):
+            for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]), ("worker", ["--kind", "normal"])):
+                with self.subTest(layer=layer, route=route), tempfile.TemporaryDirectory() as folder, \
+                        mock.patch.object(turnstile, "LAYER", layer), \
+                        mock.patch.object(turnstile, "STATE", pathlib.Path(folder) / "untouched"), \
+                        mock.patch.object(turnstile, "config", return_value={}), \
+                        mock.patch.object(turnstile, "run_child") as child, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(turnstile.main([route, *options, "--flatpak", "--max", "1", "--owner", "o", "--",
+                                                     sys.executable]), 2)
+                    self.assertIn("--flatpak works on Linux only", err.getvalue())
+                    self.assertFalse((pathlib.Path(folder) / "untouched").exists())
+                    child.assert_not_called()
+
+    def test_the_supervisor_refuses_to_run_outside_a_scope(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(turnstile, "STATE", pathlib.Path(folder) / "untouched"), \
+                mock.patch.object(turnstile.subprocess, "Popen") as spawn, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(turnstile.main(["_flatpak-job", "--unit", "no-such-unit", "--", sys.executable]), 2)
+            self.assertFalse((pathlib.Path(folder) / "untouched").exists())
+        self.assertIn("not inside its job's memory group", err.getvalue())
+        spawn.assert_not_called()
 
 
 class PlatformRunGuards(unittest.TestCase):

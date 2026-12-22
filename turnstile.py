@@ -46,6 +46,23 @@ and the internal step are both killed, a process the step had stopped stays stop
 worker command that is not refused continues it. GPU memory cannot be read on macOS: one GPU job at a time still
 holds, and a GPU job's --mem counts towards its RAM. `selftest` checks the caps of the machine it runs on.
 
+Flatpak programs (Linux only): `flatpak run` asks the user's systemd for a memory group of its own for the program it
+starts, so the program leaves the job's, where neither the job's caps nor the wait for its processes reach it, and a
+program in a Flatpak can ask Flatpak's portal to start another outside the job. A job that starts a Flatpak program,
+itself or through a script, is declared with --flatpak. Its memory group then holds a small supervisor, a filtered
+session bus (xdg-dbus-proxy) and the job, started through bubblewrap (bwrap) with that bus at the standard path and
+the user manager's private socket folder hidden. The bus lets through named keyring calls (the Secret Service) and the
+bus's own bookkeeping, nothing else: not Flatpak's portal, not systemd, not the desktop's portals, so a job that needs
+one of them fails there. The keyring calls include storing and changing secrets, not only reading them. The guard
+starts before the job and ends once every process of the job has ended; when its bus ends earlier the job goes on
+without the keyring and keeps its own status. The socket, the proxy's log (which messages went where, and names
+the job asked the bus about) and a record of the rules are in STATE/flatpak/<hash of the job's name>/, and Turnstile
+removes only the socket afterwards, where it can. Without --flatpak a job starts as it always did. The guard is
+for ordinary programs: it does not stop one that sets out to leave the job, does not reach a Flatpak program that was
+already running, and limits neither files, devices nor the network. Turnstile cannot start another job from inside it.
+Where a check finds that it cannot work (another system, memory groups off, a tool or the standard session bus missing)
+the job is refused before it waits; a fault that shows only when the guard starts refuses the job then, with 2 as well.
+
   turnstile.py status
   turnstile.py hold [--note TEXT]        the owner only
   turnstile.py release                   the owner only
@@ -53,6 +70,7 @@ holds, and a GPU job's --mem counts towards its RAM. `selftest` checks the caps 
   turnstile.py cap [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
   turnstile.py worker --kind normal|short [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
   turnstile.py selftest [--report PATH]
+  (run, cap and worker also take --flatpak, Linux only, before the --)
 
 State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\turnstile on Windows; TURNSTILE_STATE overrides). Settings: turnstile.json beside this script
 (TURNSTILE_CONFIG overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY
@@ -61,23 +79,31 @@ that use Turnstile.
 Records are replaced whole (a temporary file renamed into place), so a reader never sees part of one. `status` only
 reads: it changes and removes nothing, so it can never take a grant from a job; the record of a job that has ended stays
 until a new job replaces it, and waiting jobs remove tickets whose launcher has gone.
+A job waiting to start says why on its terminal and in a record in STATE/waiting/, which `status` shows (a record whose
+job has gone is left out, and removed by the next job that begins to wait). A GPU job's ticket, on which the order of
+the queue rests, is written once and never again. A job given no --ram has the settings' cap (job_ram_gib, for workers
+worker_ram_gib), and its waiting line says so.
 Exit status: the command's own (128 plus the signal number when a signal ended it, so 137 when its memory cap stopped
 it; on Linux, when the cap stops only a process it left behind, after it has ended, its own status stays, and the
 terminal and the log say the cap was reached; on Windows, 137 only when Windows reports the cap), 2 for a refused
 request (a command that cannot be found or is not executable included, and one that fails to start, on every layer and
-with memory groups on or off), 130 when interrupted while waiting."""
+with memory groups on or off), 130 when interrupted while waiting. With --flatpak a signal to the whole job gives
+the signal's number also when the job handles it."""
 from __future__ import annotations
 
 import argparse
 import contextlib
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -101,12 +127,33 @@ CGROUPS = Path("/sys/fs/cgroup")
 RANK = {"scheduled": 0, "research": 1, "other": 2}
 GIB = 1 << 30
 PR_SET_CHILD_SUBREAPER = 36
+# What the checks before a job's turn run: this interpreter by its own path, isolated, doing nothing. A bare name such
+# as "true" would be looked up on the PATH, and whatever stands there first would run before its turn, outside its caps.
+NOOP = [sys.executable, "-I", "-S", "-c", ""]
 # How a job runs: "linux" in a systemd scope; "session" (macOS) and "windows" under the internal step. On Linux,
 # TURNSTILE_LAYER=session runs the macOS layer with /proc readers, for tests.
 LAYERS = {"linux": ("linux", "session"), "macos": ("session",), "windows": ("windows",)}
 LAYER = os.environ.get("TURNSTILE_LAYER") or LAYERS.get(SYSTEM, ("none",))[0]
 if LAYER not in LAYERS.get(SYSTEM, ()):
     LAYER = "none"
+
+# What a job declared with --flatpak may send on the session bus: named keyring calls, on the service's own object paths
+# (which entry a program uses differs), and the signal that a prompt has ended. No --talk, --own or portal rule: even
+# the user manager's public interface stays out of reach.
+SECRET_ROOT = "/org/freedesktop/secrets"
+FLATPAK_BUS_RULES = tuple(
+    f"--call=org.freedesktop.secrets={interface}.{method}@{SECRET_ROOT}{path}"
+    for interface, methods, path in (
+        ("org.freedesktop.Secret.Service", ("OpenSession", "ReadAlias", "SearchItems", "Unlock", "GetSecrets", "CreateCollection"), ""),
+        ("org.freedesktop.Secret.Collection", ("SearchItems", "CreateItem"), "/*"),
+        ("org.freedesktop.Secret.Item", ("GetSecret", "SetSecret"), "/*"),
+        ("org.freedesktop.Secret.Session", ("Close",), "/session/*"),
+        ("org.freedesktop.Secret.Prompt", ("Prompt", "Dismiss"), "/prompt/*"),
+        ("org.freedesktop.DBus.Properties", ("Get", "GetAll"), ""),
+        ("org.freedesktop.DBus.Properties", ("Get", "GetAll"), "/*"),
+    )
+    for method in methods
+) + (f"--broadcast=org.freedesktop.secrets=org.freedesktop.Secret.Prompt.Completed@{SECRET_ROOT}/prompt/*",)
 
 
 def now() -> dt.datetime:
@@ -326,19 +373,25 @@ def available_gib() -> float | None:
     return None
 
 
-def ram_short(cfg: dict, ram: float) -> str | None:
-    """Why a job with this cap cannot start yet: it waits until its cap fits in available memory beside the reserve."""
+def ram_short(cfg: dict, ram: float, hint: str = "") -> str | None:
+    """Why a job with this cap cannot start yet: it waits until its cap fits in available memory beside the reserve.
+    hint (ram_hint) follows the shortfall."""
     avail = available_gib()
     reserve = cfg.get("ram_reserve_gib", 12)
     if avail is None:
         return "available memory cannot be read"
     if avail - reserve < ram:
-        return f"needs {ram:g} GiB of RAM beside a {reserve:g} GiB reserve, {avail:.1f} GiB available"
+        return f"needs {ram:g} GiB of RAM beside a {reserve:g} GiB reserve, {avail:.1f} GiB available{hint}"
     return None
 
 
+def ram_hint(a, default_key: str) -> str:
+    """What a RAM shortfall adds for a job given no --ram: its cap is the settings' default, which it did not choose."""
+    return "" if a.ram is not None else f" (the cap is the settings default {default_key}; give --ram GIB if the job needs less)"
+
+
 def ram_cap(a, cfg: dict, default_key: str) -> tuple[float | None, str]:
-    ram = a.ram if a.ram is not None else cfg.get(default_key, 24)
+    ram = a.ram if a.ram is not None else cfg.get(default_key, 8)
     top = cfg.get("ram_cap_max_gib", 44)
     if not 0 < ram <= top:
         return None, f"--ram must be above 0 and at most {top:g} GiB, so the rest stays free for the desktop and the agents"
@@ -373,22 +426,189 @@ def cpu_quota() -> str | None:
     return f"{threads * 50}%" if threads else None
 
 
-def grouped(cfg: dict, unit: str, ram: float, command: list[str]) -> tuple[list[str], str | None]:
+def grouped(cfg: dict, unit: str, ram: float, command: list[str], flatpak: bool = False,
+            keep: tuple[int, ...] = ()) -> tuple[list[str], str | None]:
     """The command wrapped so systemd-run starts it in its own transient scope under the user manager, with hard RAM
     and swap caps and the processor limit (cpu_quota); OOMPolicy=kill stops all of the job's processes together when one
     of them is killed for memory; a RAM cap below 1 MiB is written as 1 MiB, never 0. Returns the command and the
     scope's unit name: None when memory groups are switched off
     in the settings, so the command runs as it is, with no limit, and on Windows and macOS, where the internal step
     keeps the caps (run_supervised). Raises RuntimeError when the thread count cannot be read, so no job starts in a
-    memory group without its processor limit."""
+    memory group without its processor limit. With flatpak (--flatpak) the scope runs the guard's supervisor
+    (flatpak_job), which starts the command; keep names the lock descriptors the supervisor passes on to it."""
     if not cfg.get("memory_groups", True) or LAYER != "linux":
         return command, None
     quota = cpu_quota()
     if quota is None:
         raise RuntimeError("the processor's thread count cannot be read, so the job's processor limit cannot be set")
+    if flatpak:
+        descriptors = [argument for fd in keep for argument in ("--keep-fd", str(fd))]
+        command = [sys.executable, "-B", "-I", str(Path(__file__).resolve()), "_flatpak-job", "--unit", unit, *descriptors,
+                   "--", *command]
     return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", f"MemoryMax={max(1, int(ram * 1024))}M",
             "-p", f"MemorySwapMax={int(cfg.get('swap_cap_gib', 4) * 1024)}M", "-p", "OOMPolicy=kill", "-p", f"CPUQuota={quota}",
             "--", *command], unit
+
+
+def flatpak_folder(unit: str) -> Path:
+    """The guard's folder for a job: a short name, since a socket's path may have at most about 100 characters."""
+    return STATE.absolute() / "flatpak" / hashlib.sha256(unit.encode("utf-8")).hexdigest()[:12]
+
+
+def flatpak_wrap(command: list[str], bus: Path, keep: tuple[int, ...] = ()) -> list[str]:
+    """The command under bubblewrap: the same file system, with the filtered bus at the session bus's standard path and
+    the user manager's private socket folder hidden, for the job and everything it starts. keep: the lock descriptors
+    bubblewrap holds until the job has ended."""
+    runtime = Path(f"/run/user/{os.getuid()}")
+    sync = [argument for fd in keep for argument in ("--sync-fd", str(fd))]
+    return ["bwrap", "--dev-bind", "/", "/", "--tmpfs", str(runtime / "systemd"),
+            "--bind", str(bus), str(runtime / "bus"), "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus",
+            "--unsetenv", "DBUS_STARTER_ADDRESS", "--unsetenv", "DBUS_STARTER_BUS_TYPE", *sync, "--", *command]
+
+
+def flatpak_problem(cfg: dict) -> str | None:
+    """Why --flatpak cannot work here, or None. Asked only for a job that declares it, before it is queued or takes a
+    slot."""
+    if LAYER != "linux":
+        return "--flatpak works on Linux only, with memory groups"
+    if not cfg.get("memory_groups", True):
+        return "--flatpak needs memory groups, and memory_groups is off in the settings"
+    for binary in ("bwrap", "xdg-dbus-proxy"):
+        if not shutil.which(binary):
+            return f"--flatpak needs {binary}, which is not installed or not on the PATH"
+    runtime = Path(f"/run/user/{os.getuid()}")
+    bus = runtime / "bus"
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if (os.environ.get("XDG_RUNTIME_DIR", str(runtime)) != str(runtime) or runtime.resolve() != runtime
+            or (runtime / "systemd").resolve() != runtime / "systemd" or not (runtime / "systemd").is_dir()):
+        return f"--flatpak needs the standard runtime folder {runtime} with its systemd folder"
+    if (address.split(",guid=", 1)[0] != f"unix:path={bus}" or ";" in address
+            or bus.is_symlink() or not bus.is_socket()):
+        return f"--flatpak needs the standard session bus (DBUS_SESSION_BUS_ADDRESS=unix:path={bus})"
+    if len(os.fsencode(flatpak_folder("probe") / "bus")) > 103:
+        return "--flatpak needs a shorter state folder for its socket; set TURNSTILE_STATE to a shorter private folder"
+    try:
+        with open(os.devnull, "rb") as descriptor:
+            result = subprocess.run(flatpak_wrap(NOOP, bus, (descriptor.fileno(),)), pass_fds=(descriptor.fileno(),),
+                                    capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"--flatpak cannot start bwrap ({type(error).__name__})"
+    if result.returncode:
+        return f"--flatpak: bwrap cannot hide the user manager or replace the session bus here ({result.stderr.strip()[:200]})"
+    return None
+
+
+def refuse_without_flatpak(a, cfg: dict) -> bool:
+    why = flatpak_problem(cfg) if getattr(a, "flatpak", False) else None
+    if why:
+        say(f"refused: {why}. Do not start the Flatpak program outside its guard instead.")
+    return bool(why)
+
+
+def flatpak_proxy_command(bus: Path, ready_fd: int) -> list[str]:
+    """The filtered bus, the same rules for every declared job. --log writes which messages went where, and names the job asked the bus
+    about."""
+    return ["xdg-dbus-proxy", os.environ["DBUS_SESSION_BUS_ADDRESS"], str(bus),
+            f"--fd={ready_fd}", "--filter", "--log", *FLATPAK_BUS_RULES]
+
+
+def flatpak_scope_busy(cgroup: Path, guards: set[int]) -> bool:
+    """Whether the job's memory group still has a live process besides the guards, groups below it included. When its
+    members cannot be read it counts as busy."""
+    def unreadable(error):
+        raise error
+
+    try:
+        # os.walk's onerror, unlike a glob, does not pass over a group below that cannot be read.
+        paths = [Path(folder) / "cgroup.procs" for folder, _dirs, _files in os.walk(cgroup, onerror=unreadable)]
+        if not paths:
+            return True
+        members = {int(pid) for path in paths for pid in path.read_text(encoding="ascii").split()}
+        table = process_table()
+    except (OSError, ValueError):
+        return True
+    return any(table.get(pid, (0, "?"))[1] != "Z" for pid in members - guards)
+
+
+def flatpak_job(unit: str, command: list[str], keep: tuple[int, ...]) -> int:
+    """The guard's supervisor (`turnstile.py _flatpak-job`), inside the job's scope: it starts the proxy, then the job,
+    and stops the proxy once every process of the job has ended. Returns 2 when the guard could not be made or the
+    command could not be started, so nothing of the job ran, and otherwise the job's own exit status, also when the
+    proxy ended early. A signal to the whole job (signal_job) reaches the supervisor, bubblewrap and the proxy too: the
+    job then loses its bus, its status is the signal's (143 for SIGTERM) even when it handles the signal, the socket
+    stays, and the scope keeps the grant while any process of the job lives, as without the guard."""
+    cgroup = cgroup_of(os.getpid())
+    if cgroup is None or cgroup.name != f"{unit}.scope":
+        say("refused: the --flatpak supervisor is not inside its job's memory group; it is started by Turnstile only")
+        return 2
+    folder = flatpak_folder(unit)
+    proxy, payload, ready, peer, owns_folder = None, None, None, None, False
+    try:
+        folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.mkdir(mode=0o700)  # never another job's socket or log
+        owns_folder = True
+        bus = folder / "bus"
+        with (folder / "proxy.log").open("xb") as output:
+            # The proxy writes a byte here when it is ready, and ends when this connection closes.
+            ready, peer = socket.socketpair()
+            proxy = subprocess.Popen(flatpak_proxy_command(bus, peer.fileno()), pass_fds=(peer.fileno(),),
+                                     stdout=output, stderr=subprocess.STDOUT)
+            peer.close()
+            if not select.select([ready], [], [], 10)[0] or not ready.recv(1) or proxy.poll() is not None or not bus.is_socket():
+                say(f"refused: the --flatpak session bus did not become ready; nothing of the job runs (see {folder / 'proxy.log'})")
+                return 2
+            write_json(folder / "guard.json", {"unit": unit, "supervisor_pid": os.getpid(), "proxy_pid": proxy.pid,
+                                               "bus_rules": list(FLATPAK_BUS_RULES)})
+            report, write = os.pipe()  # as in run_child: a command that cannot be started is refused with 2 here too
+            try:
+                payload = subprocess.Popen(with_exec_step(flatpak_wrap(command, bus, keep), write), pass_fds=(*keep, write))
+            finally:
+                os.close(write)
+                if payload is None:
+                    os.close(report)
+            why = exec_report(report, "bwrap could not start it")
+            os.close(report)
+            code = payload.wait()
+            # The supervisor and the proxy are in the job's scope too; only these two do not count.
+            while flatpak_scope_busy(cgroup, {os.getpid(), proxy.pid}):
+                time.sleep(0.2)
+            if why is not None:
+                say(f"refused: the job's command cannot be started ({why}); nothing of it runs")
+                return 2
+            if proxy.poll() is not None:  # when it ended is not known; the job ran, so its own status stays
+                say("the --flatpak session bus ended before the guard closed it, so the job may have run without the keyring "
+                    f"for a time (see {folder / 'proxy.log'}); the exit status is the job's own")
+            return 128 - code if code < 0 else code
+    except (OSError, subprocess.SubprocessError, KeyError) as error:
+        if payload is None:
+            say(f"refused: the --flatpak guard failed ({type(error).__name__}; see {folder}); nothing of the job runs")
+            return 2
+        say(f"the --flatpak guard failed after the job had started ({type(error).__name__}; see {folder})")
+        code = payload.wait()
+        return 128 - code if code < 0 else code
+    finally:
+        # After a failure too, the bus stays until the job's processes have ended; only the guard's own proxy is stopped.
+        if payload is not None:
+            payload.wait()
+            while flatpak_scope_busy(cgroup, {os.getpid(), proxy.pid}):
+                time.sleep(0.2)
+        if peer is not None:
+            peer.close()
+        if ready is not None:
+            ready.close()
+        if proxy is not None:
+            if proxy.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proxy.terminate()
+            try:
+                proxy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    proxy.kill()
+                proxy.wait()
+        if owns_folder:
+            with contextlib.suppress(OSError):
+                (folder / "bus").unlink(missing_ok=True)
 
 
 def groups_problem(cfg: dict) -> str | None:
@@ -401,7 +621,7 @@ def groups_problem(cfg: dict) -> str | None:
     if cpu_quota() is None:
         return "the processor's thread count cannot be read, so the job's processor limit cannot be set"
     try:
-        r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "--", "true"],
+        r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "--", *NOOP],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"systemd-run cannot start: {exc}"
@@ -529,6 +749,58 @@ def write_json(p: Path, record: dict) -> None:
             os.fsync(folder)
         finally:
             os.close(folder)
+
+
+def waiting_record(jid: str, kind: str, a, ram: float) -> tuple[Path, dict]:
+    """Where a waiting job says why it waits, and what the record holds besides the reason (note_wait): not the command,
+    which may hold a secret and which status does not show. The name ends in .wait, not .json as every record that
+    decides a start does, so it can replace none of them, even where the folder is a link to theirs."""
+    return STATE / "waiting" / f"{jid}.wait", {
+        "id": jid, "kind": kind, "owner": a.owner, "pid": os.getpid(), "pid_started": proc_start(os.getpid()), "ram_gib": ram,
+        "ram_default": a.ram is None, "max_minutes": a.max, "enqueued_at": now().isoformat(timespec="microseconds")}
+
+
+def note_wait(path: Path, record: dict, reason: str) -> None:
+    """Record why the job waits, for `status`: its record with the current reason, written whole. A waiting job calls this
+    at every look; it writes when the reason is not the one last written, so a write that failed is tried again. Before
+    its first record it removes those whose job has gone. Whatever fails here, of whatever kind, leaves the wait as it
+    is: the record serves the report alone, and the terminal line says the same."""
+    if record.get("waiting_for") == reason:
+        return
+    with contextlib.suppress(Exception):
+        if "waiting_for" not in record:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            waiting_jobs(clean=True)
+    with contextlib.suppress(Exception):
+        write_json(path, {**record, "waiting_for": reason})
+        record["waiting_for"] = reason
+
+
+def waiting_jobs(clean: bool = False) -> list[dict]:
+    """The records of the jobs waiting to start, oldest first. A record whose job has gone is left out, and with clean (a
+    job about to wait) also removed; status lists with clean off, since it only reads. A file that is not such a record
+    (a JSON object with a pid (is_pid), the id its name gives and a kind waiting_record is given) is left out and left
+    alone. One whose launcher also has the record of a started job is left out: it stayed because its removal failed."""
+    out = []
+    try:
+        paths = sorted((STATE / "waiting").glob("*.wait"))
+    except OSError:
+        paths = []
+    for p in paths:
+        r = read_json(p)
+        if not (isinstance(r, dict) and is_pid(r.get("pid")) and isinstance(r.get("id"), str) and p.name == f"{r['id']}.wait"
+                and r.get("kind") in ("gpu", "cap", "worker, normal", "worker, short")):
+            continue
+        if not running(r["pid"], r.get("pid_started")):
+            if clean:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+            continue
+        out.append(r)
+    # Read after the waiting records, so a job that starts in between is not left standing as a waiting one.
+    started = [r for folder in ("capped", "slots") for p in (STATE / folder).glob("*.json") if (r := record_state(p)[1])] if out else []
+    out = [r for r in out if not any((s["pid"], s.get("pid_started")) == (r["pid"], r.get("pid_started")) for s in started)]
+    return sorted(out, key=lambda r: (str(r.get("enqueued_at", "")), r["id"]))
 
 
 def notify(text: str) -> None:
@@ -699,9 +971,10 @@ def with_exec_step(cmd: list[str], fd: int) -> list[str]:
     return [*cmd[:i + 1], sys.executable, "-I", "-S", "-c", EXEC_STEP, str(fd), ctype, *cmd[i + 1:]]
 
 
-def exec_report(fd: int) -> str | None:
+def exec_report(fd: int, unstarted: str = "its memory group could not be started") -> str | None:
     """Why the job did not start in its memory group, from EXEC_STEP's report, read until the exec has closed it; None
-    when the job started, or when the report cannot be read (the job may then run, so its wait goes on)."""
+    when the job started, or when the report cannot be read (the job may then run, so its wait goes on). unstarted: the
+    reason when EXEC_STEP itself never ran."""
     data = b""
     try:
         while chunk := os.read(fd, 4096):
@@ -709,7 +982,7 @@ def exec_report(fd: int) -> str | None:
     except OSError:
         return None
     if not data.startswith(b"S"):
-        return "its memory group could not be started"
+        return unstarted
     return data[1:].decode("utf-8", "replace") or None
 
 
@@ -825,16 +1098,19 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
     return code
 
 
-def wait_for_ram(cfg: dict, ram: float) -> None:
+def wait_for_ram(cfg: dict, ram: float, hint: str, path: Path, record: dict) -> None:
+    """Return once the cap fits beside the reserve; while it does not, say why on the terminal and in the waiting record
+    at path, which the caller removes."""
     last = None
     while True:
         recover_stopped_jobs()
-        reason = ram_short(cfg, ram)
+        reason = ram_short(cfg, ram, hint)
         if reason is None:
             return
         if reason != last:
             print(f"turnstile: waiting: {reason}", file=sys.stderr, flush=True)
             last = reason
+        note_wait(path, record, reason)
         time.sleep(cfg.get("poll_seconds", 5))
 
 
@@ -851,12 +1127,15 @@ def cmd_run(a) -> int:
         if not ok:
             print(f"turnstile: refused: {why}", file=sys.stderr)
             return 2
-    if refuse_without_group(cfg):
+    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
         return 2
     (STATE / "queue").mkdir(parents=True, exist_ok=True)
     t = {"id": f"{time.time_ns()}-{os.getpid()}", "class": a.cls, "project": a.project, "task": a.task, "mem_mib": a.mem,
-         "ram_gib": ram, "max_minutes": a.max, "owner": a.owner, "pid": os.getpid(), "pid_started": proc_start(os.getpid()),
-         "enqueued_at": now().isoformat(timespec="microseconds"), "command": " ".join(a.command)[:200]}
+         "ram_gib": ram, "ram_default": a.ram is None, "max_minutes": a.max, "owner": a.owner, "pid": os.getpid(),
+         "pid_started": proc_start(os.getpid()), "enqueued_at": now().isoformat(timespec="microseconds"),
+         "command": " ".join(a.command)[:200]}
+    hint = ram_hint(a, "job_ram_gib")
+    wait, waiter = waiting_record(t["id"], "gpu", a, ram)
     ticket = STATE / "queue" / f"{t['id']}.json"
     write_json(ticket, t)
     log("enqueued", ticket=t["id"], owner=a.owner, cls=a.cls, project=a.project, task=a.task, mem_mib=a.mem, ram_gib=ram,
@@ -865,8 +1144,9 @@ def cmd_run(a) -> int:
     last = None
 
     def leave(signum, _frame):
-        with contextlib.suppress(OSError):
-            ticket.unlink(missing_ok=True)
+        for p in (ticket, wait):
+            with contextlib.suppress(OSError):
+                p.unlink(missing_ok=True)
         note("left_queue", ticket=t["id"], owner=a.owner, signal=signum)
         sys.exit(130)
 
@@ -888,13 +1168,13 @@ def cmd_run(a) -> int:
             return f"the GPU is still in use by {holder_record.get('owner', 'another')}'s job"
         if SYSTEM == "macos":
             # No reading of GPU memory on macOS; the GPU shares the machine's memory, so its --mem counts as RAM.
-            return ram_short(cfg, ram + a.mem / 1024)
+            return ram_short(cfg, ram + a.mem / 1024, hint)
         mem = gpu_memory()
         if mem["free"] is None:
             return "GPU memory cannot be read"
         if mem["free"] < a.mem + cfg.get("memory_margin_mib", 512):
             return f"needs {a.mem} MiB plus margin, {mem['free']} MiB free"
-        return ram_short(cfg, ram)
+        return ram_short(cfg, ram, hint)
 
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGINT, leave)
@@ -911,9 +1191,11 @@ def cmd_run(a) -> int:
                     reason = blocked()
                     if reason is None:
                         ticket.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            wait.unlink(missing_ok=True)
                         started = now()
                         unit = f"turnstile-gpu-{t['id']}"
-                        cmd, scope = grouped(cfg, unit, ram, a.command)
+                        cmd, scope = grouped(cfg, unit, ram, a.command, getattr(a, "flatpak", False), (lock.keep(),))
                         record = {**t, "unit": unit, "scope": scope, "started_at": started.isoformat(timespec="seconds"),
                                   "expected_finish": (started + dt.timedelta(minutes=a.max)).isoformat(timespec="seconds")}
                         holder = STATE / "holder.json"
@@ -923,6 +1205,7 @@ def cmd_run(a) -> int:
         if reason != last:
             print(f"turnstile: waiting: {reason}", file=sys.stderr, flush=True)
             last = reason
+        note_wait(wait, waiter, reason)
         time.sleep(cfg.get("poll_seconds", 5))
     log("started", ticket=t["id"], owner=a.owner, cls=a.cls, project=a.project, ram_gib=ram)
     try:
@@ -943,22 +1226,27 @@ def cmd_cap(a) -> int:
     if ram is None:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
-    if refuse_without_group(cfg):
+    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
         return 2
     jid = f"{time.time_ns()}-{os.getpid()}"
+    wait, waiter = waiting_record(jid, "cap", a, ram)
 
     def leave(signum, _frame):
+        with contextlib.suppress(OSError):
+            wait.unlink(missing_ok=True)
         note("left_queue", ticket=jid, owner=a.owner, signal=signum)
         sys.exit(130)
 
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGINT, leave)
-    wait_for_ram(cfg, ram)
+    wait_for_ram(cfg, ram, ram_hint(a, "job_ram_gib"), wait, waiter)
+    with contextlib.suppress(OSError):
+        wait.unlink(missing_ok=True)
     (STATE / "capped").mkdir(parents=True, exist_ok=True)
     info = STATE / "capped" / f"{jid}.json"
     started = now()
     unit = f"turnstile-cap-{jid}"
-    cmd, scope = grouped(cfg, unit, ram, a.command)
+    cmd, scope = grouped(cfg, unit, ram, a.command, getattr(a, "flatpak", False))
     record = {"id": jid, "owner": a.owner, "pid": os.getpid(), "pid_started": proc_start(os.getpid()), "ram_gib": ram,
               "max_minutes": a.max, "unit": unit, "scope": scope, "started_at": started.isoformat(timespec="seconds"),
               "command": " ".join(a.command)[:200]}
@@ -1000,12 +1288,16 @@ def cmd_worker(a) -> int:
     if ram is None:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
-    if refuse_without_group(cfg):
+    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
         return 2
     n = cfg.get("normal_slots", 6) if a.kind == "normal" else cfg.get("short_slots", 2)
     (STATE / "slots").mkdir(parents=True, exist_ok=True)
+    hint = ram_hint(a, "worker_ram_gib")
+    wait, waiter = waiting_record(f"{time.time_ns()}-{os.getpid()}", f"worker, {a.kind}", a, ram)
 
     def leave(signum, _frame):
+        with contextlib.suppress(OSError):
+            wait.unlink(missing_ok=True)
         note("left_queue", kind=a.kind, owner=a.owner, signal=signum)
         sys.exit(130)
 
@@ -1014,17 +1306,19 @@ def cmd_worker(a) -> int:
     last = None
     while True:
         recover_stopped_jobs()
-        reason = ram_short(cfg, ram)
+        reason = ram_short(cfg, ram, hint)
         unreadable = []
         if reason is None:
             for i in range(n):
                 f = take_slot(f"{a.kind}-{i}", unreadable)
                 if f is None:
                     continue
+                with contextlib.suppress(OSError):
+                    wait.unlink(missing_ok=True)
                 info = STATE / "slots" / f"{a.kind}-{i}.json"
                 started = now()
                 unit = f"turnstile-{a.kind}-{i}-{time.time_ns()}"
-                cmd, scope = grouped(cfg, unit, ram, a.command)
+                cmd, scope = grouped(cfg, unit, ram, a.command, getattr(a, "flatpak", False), (f.keep(),))
                 record = {"id": f"{a.kind}-{i}", "owner": a.owner, "pid": os.getpid(), "pid_started": proc_start(os.getpid()),
                           "ram_gib": ram, "max_minutes": a.max, "unit": unit, "scope": scope,
                           "started_at": started.isoformat(timespec="seconds"), "command": " ".join(a.command)[:200]}
@@ -1090,12 +1384,23 @@ def cmd_worker(a) -> int:
         if reason != last:
             print(f"turnstile: waiting: {reason}", file=sys.stderr, flush=True)
             last = reason
+        note_wait(wait, waiter, reason)
         time.sleep(cfg.get("poll_seconds", 5))
 
 
 def told(record: dict, key: str) -> str:
     """A record's field as status prints it; "unknown" when the record lacks it (record_state asks only for a pid)."""
     return "unknown" if record.get(key) is None else str(record[key])
+
+
+def wait_note(record: dict) -> str:
+    """A waiting job's RAM cap and why it waits, as far as its records name them."""
+    out = ""
+    if is_number(record.get("ram_gib")):
+        out = f", RAM cap {record['ram_gib']:g} GiB" + (" (settings default)" if record.get("ram_default") is True else "")
+    if isinstance(record.get("waiting_for"), str):
+        out += f"; waiting: {record['waiting_for']}"
+    return out
 
 
 def ram_note(record: dict) -> str:
@@ -1133,8 +1438,16 @@ def cmd_status(_a) -> int:
     else:
         print("GPU: no Turnstile job running")
     queue = tickets(clean=False) if (STATE / "queue").exists() else []
+    waits = waiting_jobs()
+    # A ticket's reason comes only from its own launcher's record: the same id and the same process.
+    reasons = {(r["id"], r["pid"], str(r.get("pid_started"))): r.get("waiting_for") for r in waits if r["kind"] == "gpu"}
     print(f"Waiting: {len(queue)}" + "".join(f"\n  {i + 1}. {t['owner']} ({t['class']}{', ' + t['project'] if t.get('project') else ''}), "
-                                              f"{t['mem_mib']} MiB, {t['max_minutes']} min, queued {t['enqueued_at'][:19]}" for i, t in enumerate(queue)))
+                                              f"{t['mem_mib']} MiB, {t['max_minutes']} min, queued {t['enqueued_at'][:19]}"
+                                              f"{wait_note({**t, 'waiting_for': reasons.get((t['id'], t['pid'], str(t.get('pid_started'))))})}" for i, t in enumerate(queue)))
+    others = [r for r in waits if r["kind"] != "gpu"]
+    print(f"Waiting without GPU: {len(others)}" + "".join(
+        f"\n  {told(r, 'owner')} ({r['kind']}), {told(r, 'max_minutes')} min, queued {told(r, 'enqueued_at')[:19]}{wait_note(r)}"
+        for r in others))
     w = window_block(now(), cfg.get("windows", []), 0, "other")
     nxt = window_block(now(), cfg.get("windows", []), 24 * 60, "other")
     print("Reserved window: " + (f"open now, {w['name']}, until {w['end']}" if w else f"next {nxt['name']}, {nxt['start']} to {nxt['end']}" if nxt else "none"))
@@ -2493,14 +2806,23 @@ def main(argv=None) -> int:
     j = sub.add_parser("_job")  # the internal step on Windows and macOS
     j.add_argument("--spec", required=True)
     j.add_argument("command", nargs=argparse.REMAINDER)
+    g = sub.add_parser("_flatpak-job")  # the guard's supervisor on Linux
+    g.add_argument("--unit", required=True)
+    g.add_argument("--keep-fd", type=int, action="append", default=[])
+    g.add_argument("command", nargs=argparse.REMAINDER)
     for p in (r, c, w):
+        p.add_argument("--flatpak", action="store_true", help="the job starts a Flatpak program, itself or through a "
+                       "script: keep it in the job's memory group (Linux only; the job reaches the keyring on the session "
+                       "bus and nothing else; no protection against a program that sets out to leave the job)")
         p.add_argument("--ram", type=float, help="the job's RAM cap, GiB (default from the settings)")
         p.add_argument("--max", type=float, required=True, help="declared maximum run time, minutes")
         p.add_argument("--owner", required=True)
         p.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
-    if a.cmd == "_job" and a.command[:1] == ["--"]:
+    if a.cmd in ("_job", "_flatpak-job") and a.command[:1] == ["--"]:
         a.command = a.command[1:]
+    if a.cmd == "_flatpak-job" and not a.command:
+        ap.error("give the command after --")
     if a.cmd in ("run", "cap", "worker"):
         if a.command[:1] == ["--"]:
             a.command = a.command[1:]
@@ -2517,7 +2839,8 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
     return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker,
-            "selftest": cmd_selftest, "_job": cmd_job}[a.cmd](a)
+            "selftest": cmd_selftest, "_job": cmd_job,
+            "_flatpak-job": lambda job: flatpak_job(job.unit, job.command, tuple(job.keep_fd))}[a.cmd](a)
 
 
 if __name__ == "__main__":
