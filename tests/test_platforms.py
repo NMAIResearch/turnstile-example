@@ -25,7 +25,10 @@ each one that passed there (it guards what that version already did, or closes a
 docstring or in its class's, and so does each one that errors there, with why. The PlatformRunGuards class holds the
 test for the fault that the run on GitHub's Windows runners of 18 November 2026 found in these tests: a class that took
 another class's test parts without its skips. The WaitingRecords class: on every system a waiting job says why in
-status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer.
+status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer. The RefusedAtOnce class: settings, a
+registry or a state folder that cannot be used are refused with one line and 2 before anything is queued. The HelpText
+class: --help names the commands first. The WindowsLauncher and GpuUsersOnWindows classes, with stand-ins: a .cmd file
+given by its bare name is refused, every wait for the step has a time limit, and status names GPU programs whole.
 """
 from __future__ import annotations
 
@@ -922,6 +925,39 @@ class WindowsNative(unittest.TestCase):
         self.assertTrue(turnstile.running(os.getpid(), turnstile.proc_start(os.getpid())))
         self.assertGreater(turnstile.available_gib(), 0)
         self.assertIsNone(turnstile.groups_problem({"memory_groups": True}))
+
+    def test_a_cmd_file_is_refused_by_its_bare_name_and_runs_through_cmd(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = pathlib.Path(folder)
+            (tmp / "greet.cmd").write_text("@echo off\necho hello %1\n")
+            (tmp / "turnstile.json").write_text(json.dumps({"ram_reserve_gib": 0, "job_ram_gib": 1, "poll_seconds": 0.1}))
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "TURNSTILE_STATE": str(tmp / "state"),
+                   "TURNSTILE_CONFIG": str(tmp / "turnstile.json")}
+            for words, code, said in ((["greet", "you"], 2, "-- cmd /c greet"), (["cmd", "/c", "greet", "you"], 0, "hello you")):
+                with self.subTest(words=words):
+                    r = subprocess.run([sys.executable, str(TOOL), "cap", "--max", "1", "--owner", "x", "--", *words], env=env,
+                                       capture_output=True, text=True, timeout=120)
+                    self.assertEqual(r.returncode, code, r.stderr)
+                    self.assertIn(said, r.stdout + r.stderr)
+
+    def test_a_break_sent_to_turnstile_ends_a_running_job(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp, started = pathlib.Path(folder), pathlib.Path(folder) / "started"
+            (tmp / "turnstile.json").write_text(json.dumps({"ram_reserve_gib": 0, "job_ram_gib": 1, "poll_seconds": 0.1}))
+            env = {**os.environ, "TURNSTILE_STATE": str(tmp / "state"), "TURNSTILE_CONFIG": str(tmp / "turnstile.json")}
+            job = f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\ntime.sleep(90)\n"
+            p = subprocess.Popen([sys.executable, str(TOOL), "cap", "--max", "2", "--owner", "x", "--", sys.executable, "-c", job],
+                                 env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            try:
+                end = time.monotonic() + 60
+                while not started.exists() and time.monotonic() < end:
+                    time.sleep(0.1)
+                self.assertTrue(started.exists())
+                p.send_signal(signal.CTRL_BREAK_EVENT)
+                self.assertNotEqual(p.wait(timeout=30), 0)  # long before the job's own 90 s
+            finally:
+                p.kill()
+                p.wait()
 
     @unittest.skipIf("PYTHON_CPU_COUNT" in os.environ or "cpu_count" in sys._xoptions, "Python's own count is set")
     def test_the_thread_count_is_windows_own(self):
@@ -3410,8 +3446,10 @@ class WaitingRecords(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        cfg = self.tmp / "turnstile.json"  # a reserve no machine has, so every job waits
-        cfg.write_text(json.dumps({"normal_slots": 1, "poll_seconds": 0.1, "ram_reserve_gib": 10 ** 6, "job_ram_gib": 1,
+        cfg = self.tmp / "turnstile.json"
+        # With the cap just short of the whole memory: never free, and not refused as more than the machine has.
+        self.reserve = round(turnstile.total_gib() - 1.02, 2)
+        cfg.write_text(json.dumps({"normal_slots": 1, "poll_seconds": 0.1, "ram_reserve_gib": self.reserve, "job_ram_gib": 1,
                                    "worker_ram_gib": 1, "memory_groups": False, "windows": []}))
         self.env = {**os.environ, "TURNSTILE_STATE": str(self.tmp / "state"), "TURNSTILE_CONFIG": str(cfg)}
 
@@ -3434,7 +3472,7 @@ class WaitingRecords(unittest.TestCase):
                     self.assertIn("w (cap), 1.0 min", out)
                     self.assertIn("w (worker, normal), 1.0 min", out)
                     self.assertEqual(out.count("RAM cap 1 GiB (settings default); waiting: needs 1 GiB of RAM beside a "
-                                               "1e+06 GiB reserve"), 2)
+                                               f"{self.reserve:g} GiB reserve"), 2)
                     records = [p.read_text(encoding="utf-8") for p in (self.tmp / f"state{layer}" / "waiting").glob("*.wait")]
                     self.assertEqual(len(records), 2)
                     self.assertNotIn("a word of the command", "".join(records))  # it may hold a secret
@@ -3446,6 +3484,165 @@ class WaitingRecords(unittest.TestCase):
                 if not WINDOWS:  # there terminate() ends the launcher at once, and the next job that waits clears its record
                     self.assertEqual([p.returncode for p in jobs], [130, 130])
                     self.assertEqual(list((self.tmp / f"state{layer}" / "waiting").glob("*.wait")), [])
+
+
+class RefusedAtOnce(unittest.TestCase):
+    """Every system: settings, a registry or a state folder that cannot be used give one line that names the file, and
+    2, not a traceback and 1, which an agent reads as its job's own failure. Nothing of the job runs and nothing is
+    queued."""
+    COMMANDS = (["status"], ["cap"], ["run", "--class", "other", "--mem", "1"], ["worker", "--kind", "normal"])
+    SETTINGS = {"poll_seconds": 0.1, "ram_reserve_gib": 0, "job_ram_gib": 0.5, "worker_ram_gib": 0.5, "windows": []}
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg, self.registry, self.ran = self.tmp / "settings.json", self.tmp / "projects.json", self.tmp / "ran"
+        self.cfg.write_text(json.dumps(self.SETTINGS))
+        self.env = {**os.environ, "TURNSTILE_STATE": str(self.tmp / "state"), "TURNSTILE_CONFIG": str(self.cfg),
+                    "TURNSTILE_REGISTRY": str(self.registry)}
+
+    def tool(self, *args):
+        job = [] if args[0] == "status" else ["--max", "1", "--owner", "x", "--", sys.executable, "-c",
+                                              f"import pathlib; pathlib.Path({str(self.ran)!r}).touch()"]
+        return subprocess.run([sys.executable, str(TOOL), *args, *job], env=self.env, capture_output=True, text=True, timeout=120)
+
+    def refused(self, args, file):
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+        self.assertTrue(r.stderr.startswith(f"turnstile: refused: {file}: "), r.stderr)
+        self.assertFalse(self.ran.exists())
+        self.assertFalse((self.tmp / "state" / "queue").exists())
+        return r.stderr
+
+    def test_settings_that_cannot_be_read(self):
+        window = {"name": "night", "start": "05:55", "end": "06:45"}
+        for name, text in (("a missing file", None), ("a comma too many", '{"windows": [],}'), ("a list", "[]"),
+                           ("a time of three digits", json.dumps({"windows": [{**window, "start": "5:55"}]})),
+                           ("a window with no end", json.dumps({"windows": [{"name": "night", "start": "05:55"}]}))):
+            self.cfg.unlink(missing_ok=True)
+            if text is not None:
+                self.cfg.write_text(text)
+            for args in self.COMMANDS:
+                with self.subTest(settings=name, command=args[0]):
+                    self.refused(args, self.cfg)
+
+    def test_a_byte_order_mark_is_passed_over(self):
+        self.cfg.write_text(json.dumps(self.SETTINGS), encoding="utf-8-sig")
+        self.registry.write_text(json.dumps({"projects": []}), encoding="utf-8-sig")
+        self.assertEqual(self.tool("status").returncode, 0)
+        r = self.tool("cap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.ran.exists())
+        r = self.tool("run", "--class", "research", "--project", "p", "--task", "t", "--mem", "1")
+        self.assertIn("p is not in the project registry", r.stderr)
+
+    def test_a_registry_that_cannot_be_read(self):
+        for text in (None, '{"projects": [],}'):
+            if text is not None:
+                self.registry.write_text(text)
+            with self.subTest(registry=text):
+                self.refused(["run", "--class", "research", "--project", "p", "--task", "t", "--mem", "1"], self.registry)
+        self.assertEqual(self.tool("cap").returncode, 0)  # which needs no registry
+
+    def test_a_state_folder_that_cannot_be_used(self):
+        blocked = self.tmp / "a file"
+        blocked.touch()
+        places = [blocked / "state"]
+        if not WINDOWS and os.geteuid() != 0:
+            shut = self.tmp / "shut"
+            shut.mkdir()
+            shut.chmod(0o555)
+            self.addCleanup(shut.chmod, 0o755)
+            places += [shut, shut / "state"]
+        for place in places:
+            self.env["TURNSTILE_STATE"] = str(place)
+            for args in (["cap"], ["worker", "--kind", "normal"]):
+                with self.subTest(place=place.name, command=args[0]):
+                    self.assertIn("run Turnstile outside the sandbox", self.refused(args, place))
+
+    def test_the_refusal_names_systemd_only_where_jobs_run_under_it(self):
+        with mock.patch.object(turnstile, "groups_problem", return_value="synthetic"):
+            for layer, cfg, named in (("windows", {}, False), ("session", {}, False), ("linux", {}, True),
+                                      ("linux", {"memory_groups": False}, False)):
+                with self.subTest(layer=layer, cfg=cfg), mock.patch.object(turnstile, "LAYER", layer), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertTrue(turnstile.refuse_without_group(cfg))
+                    self.assertIn("Do not start the job without Turnstile.", err.getvalue())
+                    self.assertEqual("systemd" in err.getvalue(), named)
+
+
+class HelpText(unittest.TestCase):
+    def test_the_commands_come_first_and_the_windows_path_is_whole(self):
+        """Fails on the version of 22 December 2026: the commands stood after sixty lines, and the path held a tab."""
+        r = subprocess.run([sys.executable, str(TOOL), "--help"], env={**os.environ, "COLUMNS": "120"}, capture_output=True,
+                           text=True, timeout=60)
+        self.assertTrue(any("turnstile.py status" in line for line in r.stdout.splitlines()[:10]), r.stdout[:900])
+        self.assertIn("%LOCALAPPDATA%\\turnstile on Windows", r.stdout)
+        self.assertNotIn("\t", r.stdout)
+        r = subprocess.run([sys.executable, str(TOOL), "run", "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("other for ordinary jobs", " ".join(r.stdout.split()))
+
+
+class WindowsLauncher(unittest.TestCase):
+    """What a stranger on Windows meets first, with stand-ins: npm and the like are .cmd files, which Windows does not
+    start by their bare names; and Ctrl+C must be handled while a job runs. WindowsNative tries both for real."""
+
+    def test_a_cmd_file_is_refused_before_any_wait_with_the_way_that_works(self):
+        for found, by_windows, starts in ((r"C:\nodejs\npm.CMD", False, False), (r"C:\tools\npm.bat", False, False),
+                                          (r"C:\nodejs\npm.CMD", True, True), (r"C:\tools\npm.EXE", False, True)):
+            with self.subTest(found=found, by_windows=by_windows), mock.patch.object(turnstile, "SYSTEM", "windows"), \
+                    mock.patch.object(turnstile.shutil, "which", return_value=found), \
+                    mock.patch.object(turnstile, "windows_finds", return_value=by_windows), \
+                    mock.patch.object(turnstile, "cmd_cap", return_value=0) as launch, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = turnstile.main(["cap", "--max", "1", "--owner", "x", "--", "npm", "test"])
+                self.assertEqual((code, launch.called), (0, True) if starts else (2, False))
+                if not starts:
+                    self.assertIn(f"npm is a {found[-4:].lower()} file", err.getvalue())
+                    self.assertIn("-- cmd /c npm ...", err.getvalue())
+
+    def test_every_wait_for_the_step_has_a_time_limit(self):
+        """On Windows Python handles a signal only once a wait has returned."""
+        child, record = mock.Mock(pid=424242), {"id": "r", "owner": "t", "ram_gib": 1, "unit": "fixed", "max_minutes": 1}
+        child.wait.side_effect = [subprocess.TimeoutExpired("step", 0.5), subprocess.TimeoutExpired("step", 0.5), 7, 7]
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                with mock.patch.object(turnstile, "STATE", pathlib.Path(folder)), mock.patch.object(turnstile, "LAYER", "windows"), \
+                        mock.patch.object(turnstile, "config", return_value={}), \
+                        mock.patch.object(turnstile, "start_step", return_value=child), \
+                        mock.patch.object(turnstile, "proc_start", return_value="s"), \
+                        mock.patch.object(turnstile, "open_job_when_made", return_value=None), \
+                        mock.patch.object(turnstile, "wait_for_job"), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(turnstile.run_supervised(["payload"], 1, record), 7)
+            finally:
+                for s, h in handlers.items():
+                    signal.signal(s, h)
+        self.assertEqual([c.kwargs.get("timeout") for c in child.wait.call_args_list], [0.5] * 4)
+
+
+class GpuUsersOnWindows(unittest.TestCase):
+    def test_a_path_with_a_space_and_a_memory_that_is_not_given(self):
+        answers = {"--query-gpu": "24576, 1000, 23576\n",
+                   "--query-compute-apps": "77, C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe, [N/A]\n"}
+
+        def run(args, **_kw):
+            return subprocess.CompletedProcess(args, 0, answers[args[1].split("=")[0]], "")
+
+        holder = {"pid": os.getpid(), "child_pid": os.getpid(), "owner": "o", "class": "other"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(turnstile, "STATE", pathlib.Path(folder)), \
+                mock.patch.object(turnstile, "config", return_value={"windows": []}), \
+                mock.patch.object(turnstile, "SYSTEM", "windows"), mock.patch.object(turnstile, "available_gib", return_value=10.0), \
+                mock.patch.object(turnstile, "alive", return_value=True), mock.patch.object(turnstile, "proc_start", return_value=None), \
+                mock.patch.object(turnstile.subprocess, "run", side_effect=run):
+            for running, line in ((False, "outside Turnstile: chrome.exe (memory not given)"),
+                                  (True, "outside Turnstile (may include the running job's own): chrome.exe (memory not given)")):
+                if running:
+                    (pathlib.Path(folder) / "holder.json").write_text(json.dumps(holder))
+                with self.subTest(running=running), contextlib.redirect_stdout(io.StringIO()) as out:
+                    turnstile.cmd_status(None)
+                    self.assertIn(line + "\n", out.getvalue())
 
 
 class FlatpakElsewhere(unittest.TestCase):
@@ -3485,7 +3682,7 @@ class PlatformRunGuards(unittest.TestCase):
     of another class by that class's name, and the skipIf and skipUnless decorators of both classes written as a call of
     an attribute with the condition first, each compared by its name and its condition as Python reads it. Parts taken
     in other ways, inside a method among them, and skips written or placed in other ways it does not read, and it fails
-    if its search no longer finds FirstReadRecovery; the README's Tests section lists them."""
+    if its search no longer finds FirstReadRecovery; REVIEW_HISTORY.md lists them."""
 
     def test_a_class_that_borrows_another_s_parts_carries_its_skips(self):
         tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))

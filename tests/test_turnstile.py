@@ -34,6 +34,9 @@ The --flatpak guard (FlatpakGuard, against fakes; FlatpakGuardLive, for real whe
 standard session bus are there): it is refused before any wait where it cannot work; its bus lets through named keyring
 calls and nothing else; the payload starts only once the bus is ready and never without it; the proxy ends after every
 process of the job; the lock descriptors reach the job; a job without --flatpak starts as before.
+A job that could never start is refused with 2 before it is queued, while a GPU reading that fails for now still waits;
+every word reaches the job as written, dollar and percent signs included; one Ctrl+C in a terminal reaches the job once;
+the job's own GPU programs are not listed as outside; and two time zones do not turn the queue round.
 Not separately tested: the second admission check made while holding the lock (its race window is too narrow).
 """
 from __future__ import annotations
@@ -46,12 +49,14 @@ import io
 import json
 import os
 import pathlib
+import pty
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from unittest import mock
@@ -212,6 +217,26 @@ class PureFunctions(unittest.TestCase):
             self.assertLessEqual(ram + 12, AVAILABLE, key)
             self.assertEqual(ram, 8, key)  # as in the shipped settings
 
+    def test_no_word_of_the_job_reaches_systemd_run_with_a_dollar_sign(self):
+        """systemd-run replaces ${NAME}, $NAME and $$ in the words it is given (with --scope since systemd 258)."""
+        for word in ("${X}", "$X", "$$", "a$b", "%24", "%2524"):
+            with self.subTest(word=word):
+                command = turnstile.with_exec_step(["systemd-run", "--", "job", word], 3)
+                self.assertEqual([w for w in command if "$" in w], [])
+
+    def test_a_job_that_just_fits_the_card_and_the_machine_is_not_refused(self):
+        with mock.patch.object(turnstile, "gpu_memory", return_value={"total": 16376, "free": 0}), \
+                mock.patch.object(turnstile, "total_gib", return_value=20.0):
+            for ram, mem, starts in ((8, 15864, True), (8, 15865, False), (8.1, 1, False), (8, None, True), (8.1, None, False)):
+                with self.subTest(ram=ram, mem=mem):
+                    why = turnstile.never_starts({}, ram, "--ram", mem)
+                    self.assertEqual(why is None, starts, why)
+            with mock.patch.object(turnstile, "SYSTEM", "macos"):  # there --mem counts towards the job's RAM
+                self.assertIsNone(turnstile.never_starts({}, 7, "--ram", 1024))
+                self.assertIn("--mem", turnstile.never_starts({}, 7, "--ram", 1025))
+        with mock.patch.object(turnstile, "total_gib", return_value=None):  # a reading that fails refuses nothing
+            self.assertIsNone(turnstile.never_starts({}, 1000, "--ram", None))
+
 
 class Process(unittest.TestCase):
     groups = False
@@ -270,11 +295,14 @@ class Process(unittest.TestCase):
         return p
 
     def paused_job(self, function):
+        """A GPU job that stops at its first call of the function once it is in the queue, until resume is there; the
+        checks before the queue call it too, and pass."""
         ready, resume, finish = self.tmp / "admission-ready", self.tmp / "resume", self.tmp / "finish"
         output = self.tmp / "launcher.txt"
         wrapper = (f"import sys, time\nfrom pathlib import Path\nsys.path.insert(0, {str(TOOL.parent)!r})\n"
                    f"import turnstile as t\noriginal = t.{function}\n"
-                   f"def pause(*args):\n    Path({str(ready)!r}).touch()\n    end = time.monotonic() + 10\n"
+                   f"def pause(*args):\n    if not Path({str(self.tmp / 'state' / 'queue')!r}).exists(): return original(*args)\n"
+                   f"    Path({str(ready)!r}).touch()\n    end = time.monotonic() + 10\n"
                    f"    while not Path({str(resume)!r}).exists():\n"
                    "        if time.monotonic() > end: raise RuntimeError('admission barrier timeout')\n"
                    "        time.sleep(0.01)\n    return original(*args)\n"
@@ -640,6 +668,7 @@ class Process(unittest.TestCase):
                 mock.patch.object(turnstile, "config", return_value=json.loads(self.cfg.read_text())),
                 mock.patch.object(turnstile, "gpu_memory", return_value={"total": 16376, "used": 0, "free": 16376, "procs": []}),
                 mock.patch.object(turnstile, "available_gib", return_value=60.0),
+                mock.patch.object(turnstile, "total_gib", return_value=64.0),
                 mock.patch.object(turnstile, "adopt_orphans", return_value=True, create=True),
                 mock.patch.object(turnstile.subprocess, "Popen", side_effect=tracked)]
 
@@ -1101,7 +1130,7 @@ class Process(unittest.TestCase):
         out = self.wait_for_status("Worker slots (normal): 1 of 1")
         while "Capped jobs without GPU: 1" not in out:
             out = self.wait_for_status("Capped jobs without GPU: 1")
-        self.assertIn("Waiting without GPU: 0", out)
+        self.assertIn("Waiting without GPU: 0", self.status())  # asked again: the answer above may have caught one starting
         self.assertEqual([p.wait(timeout=30) for p in jobs], [0, 0])
 
     def test_a_ticket_s_reason_comes_only_from_its_own_launcher_s_record(self):
@@ -1139,6 +1168,129 @@ class Process(unittest.TestCase):
         self.assertEqual("".join(sorted(p.stem for p in waiting.glob("?.wait"))), "abcdefghi")
         self.set_available(20)
         self.assertEqual(cpu.wait(timeout=30), 0)
+
+    ROUTES = {"cap": ["cap"], "run": ["run", "--class", "other", "--mem", "1"], "worker": ["worker", "--kind", "normal"]}
+
+    def tool(self, route, *command, options=(), **env):
+        return subprocess.run([sys.executable, str(TOOL), *self.ROUTES[route], *options, "--max", "1", "--owner", "x", "--", *command],
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+
+    def test_the_job_s_words_arrive_unchanged(self):
+        """With memory groups on it fails on the version of 22 December 2026 under systemd 258 and later."""
+        words = ["${X}", "$X", "$$", "%24", "%", "%25$", "100%", "a$b", "", "two words", "x" * 100000]
+        show = "import json, sys; print(json.dumps(sys.argv[1:]))"
+        for route in self.ROUTES:
+            for env in ({}, {"X": "one two"}):
+                with self.subTest(route=route, env=env):
+                    r = self.tool(route, sys.executable, "-c", show, *words, **env)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(r.stdout), words)
+
+    def test_a_job_that_can_never_start_is_refused_before_it_is_queued(self):
+        missing = {"TURNSTILE_SMI": str(self.tmp / "no-nvidia-smi")}
+        cases = [("run", [], missing, "for a job without the GPU use cap"),
+                 ("run", ["--mem", "16377"], {}, "are more than the card's 16376 MiB; give a smaller --mem")]
+        for route, option in (("cap", "job_ram_gib"), ("run", "job_ram_gib"), ("worker", "worker_ram_gib")):
+            cases += [(route, [], {"reserve": 63.5}, option), (route, ["--ram", "2"], {"reserve": 63.5}, "--ram")]
+        for route, options, change, says in cases:
+            env = {k: v for k, v in change.items() if k != "reserve"}
+            self.write_config(ram_reserve_gib=change.get("reserve", 12))
+            with self.subTest(route=route, options=options, change=change):
+                r = self.tool(route, "true", options=options, **env)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("turnstile: refused: ", r.stderr)
+                self.assertIn(says, r.stderr)
+                if "reserve" in change:
+                    self.assertIn("ram_reserve_gib", r.stderr)
+                self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+                self.assertFalse((self.tmp / "state").exists())
+
+    def test_a_gpu_reading_that_fails_with_nvidia_smi_there_still_waits(self):
+        smi = pathlib.Path(self.env["TURNSTILE_SMI"])
+        good = smi.read_text()
+        smi.write_text("#!/bin/sh\nexit 9\n")
+        p = self.job("later", seconds=0.1)
+        self.wait_for_status("waiting: GPU memory cannot be read")
+        self.assertIsNone(p.poll())
+        smi.write_text(good)
+        self.assertEqual(p.wait(timeout=30), 0)
+
+    def test_the_gpu_processes_of_the_job_are_not_called_outside(self):
+        apps, child = self.tmp / "apps", self.tmp / "child"
+        smi = pathlib.Path(self.env["TURNSTILE_SMI"])
+        smi.write_text("#!/bin/sh\ncase \"$1\" in --query-gpu*) echo '16376, 1000, 12000';; *) cat %s;; esac\n" % shlex.quote(str(apps)))
+        apps.write_text("")
+        p = subprocess.Popen([sys.executable, str(TOOL), *self.ROUTES["run"], "--max", "1", "--owner", "x", "--", "sh", "-c",
+                              f"sleep 6 & echo $! > {shlex.quote(str(child))}.new; mv {shlex.quote(str(child))}.new {shlex.quote(str(child))}; wait"],
+                             env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.reap, p)
+        self.wait_for(child)
+        self.wait_for_status("GPU: running x")
+        apps.write_text(f"{child.read_text().strip()}, python3, 8000\n")
+        self.assertIn("outside Turnstile: none", self.status())
+        apps.write_text(f"{child.read_text().strip()}, python3, 8000\n{os.getpid()}, /usr/bin/other, 70\n")
+        self.assertIn("outside Turnstile: other 70 MiB\n", self.status())
+        self.assertEqual(p.wait(timeout=30), 0)
+
+    def test_two_time_zones_do_not_turn_the_queue_round(self):
+        subprocess.run([sys.executable, str(TOOL), "hold"], env=self.env, capture_output=True, check=True)
+        self.env["TZ"] = "EAST-5"
+        first = self.job("first", seconds=0.1)
+        self.wait_for_status("1. first")
+        self.env["TZ"] = "UTC0"
+        second = self.job("second", seconds=0.1)
+        self.wait_for_status("Waiting: 2")
+        self.env["TZ"] = "THREE-3"
+        out = self.status()
+        self.assertRegex(out, r"1\. first .*\n  2\. second ")
+        shown = [dt.datetime.fromisoformat(part.split(",")[0]) for part in out.split("queued ")[1:]]
+        here = dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).replace(tzinfo=None)
+        for when in shown:  # each in the local time of the one who asks
+            self.assertLess(abs((here - when).total_seconds()), 60, out)
+        subprocess.run([sys.executable, str(TOOL), "release"], env=self.env, capture_output=True, check=True)
+        self.assertEqual([first.wait(timeout=30), second.wait(timeout=30)], [0, 0])
+        self.assertEqual([n for k, n, _t in self.read_events() if k == "start"], ["first", "second"])
+
+    def ctrl_c(self, *command):
+        """The job in a terminal of its own, and one Ctrl+C there once it says ready: what it printed, and its status."""
+        ours, theirs = pty.openpty()
+        p = subprocess.Popen([sys.executable, str(TOOL), "cap", "--max", "1", "--owner", "x", "--", *command], env=self.env,
+                             stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True,
+                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        self.addCleanup(self.reap, p)
+        os.close(theirs)
+        out, pressed = b"", False
+        with contextlib.suppress(OSError):  # the terminal's last program has gone
+            while part := os.read(ours, 4096):
+                out += part
+                if not pressed and b"ready" in out:
+                    pressed = True
+                    time.sleep(0.3)
+                    os.write(ours, b"\x03")
+        os.close(ours)
+        return out.decode(errors="replace"), p.wait(timeout=30)
+
+    def test_one_ctrl_c_reaches_the_job_once(self):
+        count = ("import signal, time\nseen = []\nsignal.signal(signal.SIGINT, lambda *_: seen.append(1))\nprint('ready', flush=True)\n"
+                 "end = time.monotonic() + 2\nwhile time.monotonic() < end:\n    time.sleep(0.05)\nprint('interrupts:', len(seen))\n")
+        out, code = self.ctrl_c(sys.executable, "-c", count)
+        self.assertEqual(code, 0, out)
+        self.assertIn("interrupts: 1", out)
+        save = ("import time\ntry:\n    print('ready', flush=True)\n    time.sleep(20)\nexcept KeyboardInterrupt:\n    time.sleep(1)\n"
+                "    print('checkpoint saved')\n")
+        out, code = self.ctrl_c(sys.executable, "-c", save)
+        self.assertEqual(code, 0, out)
+        self.assertIn("checkpoint saved", out)
+
+    def test_a_ctrl_c_still_reaches_a_job_the_terminal_does_not(self):
+        """timeout moves itself out of the terminal's foreground group, so only Turnstile can pass the Ctrl+C on; timeout
+        then passes on one of its own, so the job may see more than one. A guard: it passes on the version of 22 December
+        2026."""
+        job = ("import signal, time\nseen = []\nsignal.signal(signal.SIGINT, lambda *_: seen.append(1))\nprint('ready', flush=True)\n"
+               "end = time.monotonic() + 15\nwhile not seen and time.monotonic() < end:\n    time.sleep(0.05)\n"
+               "print('stopped' if seen else 'never reached')\n")
+        out, _code = self.ctrl_c("timeout", "20", sys.executable, "-c", job)
+        self.assertIn("stopped", out)
 
 
 @unittest.skipUnless(groups_work(), "systemd-run --user --scope does not work here")
@@ -1352,7 +1504,7 @@ class FlatpakGuard(unittest.TestCase):
             for declared in (False, True):
                 with self.subTest(route=route, declared=declared), tempfile.TemporaryDirectory() as folder, \
                         mock.patch.object(turnstile, 'STATE', pathlib.Path(folder)), \
-                        mock.patch.object(turnstile, 'config', return_value={'windows': []}), \
+                        mock.patch.object(turnstile, 'config', return_value={'windows': [], 'ram_reserve_gib': 0}), \
                         mock.patch.object(turnstile, 'flatpak_problem', return_value=None) as guard, \
                         mock.patch.object(turnstile, 'refuse_without_group', return_value=False), \
                         mock.patch.object(turnstile, 'ram_short', return_value=None), \
@@ -1768,6 +1920,21 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("memory group could not be started", r.stderr)
         self.assertFalse(marker.exists())
+
+    def test_a_systemd_that_does_not_know_a_setting_is_found_before_the_wait(self):
+        """Fails on the version of 22 December 2026: its check asked for MemoryMax alone, so on a systemd before 253,
+        which knows no OOMPolicy for a scope, the job waited its turn and was then refused."""
+        fake = self.tmp / "bin" / "systemd-run"
+        fake.write_text(fake.read_text().replace("#!/bin/sh\n", '#!/bin/sh\ncase " $* " in *" OOMPolicy=kill "*) '
+                                                 'echo "Unknown assignment: OOMPolicy=kill" >&2; exit 1;; esac\n', 1))
+        r = self.cap("true")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("Unknown assignment: OOMPolicy=kill", r.stderr)
+        self.assertTrue(r.stderr.endswith(
+            "Do not start the job without Turnstile. If an agent's sandbox blocks it, run Turnstile outside the sandbox. "
+            "Without a systemd user session, or with systemd older than 253, the machine's owner can set "
+            "\"memory_groups\": false in the settings; jobs then have no memory cap and no processor limit.\n"), r.stderr)
+        self.assertFalse((self.tmp / "state").exists())
 
     def test_F03_the_job_s_own_status_and_output_come_through(self):
         """A guard: it passed on the version the first read saw, before the exec step."""

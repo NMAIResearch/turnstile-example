@@ -7,9 +7,11 @@ tests fail on the version their read saw; each one that passed there says so in 
 note to its finding names it (the `FourthReadCoverage` and `FifthReadCoverage` tests, for lines that no mutant changed,
 belong to no finding).
 
-"This version" in the notes below is the last version of November 2026, for which they were written. The version of 22
-December 2026 adds parts to `turnstile.py` (the README lists them) and closes no finding here; the tests the notes name
-still pass with it.
+"This version" in the notes below is the last version of November 2026, for which they were written. The versions of 22
+and 23 December 2026 change `turnstile.py` (the README lists how) and close no finding here; the tests the notes name
+still pass with them. Since 23 December the README's account of earlier reads and runs is in `REVIEW_HISTORY.md`: look
+there where these notes say "the README" of a read, a run or the reach of `PlatformRunGuards`. What the maker found is
+at the end.
 
 The seventh read checked the code of the version two before the last of November. The version after that read
 changed only wording. The last version of November keeps `turnstile.py` as that read saw it and adds a skip and a test to
@@ -634,3 +636,14 @@ paragraph under it, which gives that run's result. Wording only: no test checks 
 Note: Unchanged, and open: in code older than the change this read checked. On Linux, with `TURNSTILE_LAYER` set to
 `windows` or to a name no system has, the layer is `none` and the message a run meets says that Turnstile runs on Linux,
 Windows and macOS, not on linux: tried. This version changes no code.
+
+## Found by the maker
+
+On 23 December 2026, from no read. All three are in the version of 22 December too, and unchanged.
+
+- A word of the job that is not valid UTF-8 (a file name with a stray byte) ends `run`, `cap` and `worker` with a
+  traceback and 1, before the job starts, as the job's record cannot be written. Tried on Linux.
+- With memory groups off, `status` gives as a job's RAM what the whole memory group around it uses, for example the
+  terminal's, against a cap that is not kept then. Tried on Linux.
+- A `--max` longer than the time between two reserved windows never starts. Its waiting line names the window, not that
+  it can never fit.

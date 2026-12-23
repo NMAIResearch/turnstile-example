@@ -2,11 +2,20 @@
 """Turnstile: a shared GPU queue and worker slots for every agent session on one workstation: Linux, Windows or macOS
 (a worked example).
 
-One GPU job at a time. While the owner holds the GPU (for example to play a game) nothing new starts. Then scheduled runs in
-their reserved window, then jobs for a registered research project (named with the task that puts the job in the
-project's approved scope), then everything else, first come, first served. A reserved window lasts from its warning to
-its end time, and for as long as one of its runs (systemd user units) is still going, including a run that starts late,
-or its state cannot be read (any state but a known running, inactive or failed one).
+  turnstile.py status
+  turnstile.py hold [--note TEXT]        the owner only
+  turnstile.py release                   the owner only
+  turnstile.py run --class scheduled|research|other [--project ID --task TASK] --mem MIB [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
+  turnstile.py cap [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
+  turnstile.py worker --kind normal|short [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
+  turnstile.py selftest [--report PATH]
+  (run, cap and worker also take --flatpak, Linux only, before the --)
+
+One GPU job at a time. While the owner holds the GPU (for example to play a game) nothing new starts. Then scheduled
+runs in their reserved window, then jobs for a registered research project (named with the task the job belongs to),
+then everything else, first come, first served. A reserved window lasts from its warning to its end time, and for as
+long as one of its runs (systemd user units) is still going, including a run that starts late, or its state cannot be
+read (any state but a known running, inactive or failed one).
 A running job is never pre-empted. Each job declares the GPU memory it needs and a maximum run time; Turnstile starts it
 only when that memory is free, and reports, never stops, a GPU job that runs past its maximum. A job's grant is released
 only when all of its processes have ended, whatever fails after the job has started and also when Turnstile itself is
@@ -63,17 +72,8 @@ already running, and limits neither files, devices nor the network. Turnstile ca
 Where a check finds that it cannot work (another system, memory groups off, a tool or the standard session bus missing)
 the job is refused before it waits; a fault that shows only when the guard starts refuses the job then, with 2 as well.
 
-  turnstile.py status
-  turnstile.py hold [--note TEXT]        the owner only
-  turnstile.py release                   the owner only
-  turnstile.py run --class scheduled|research|other [--project ID --task PACKET] --mem MIB [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
-  turnstile.py cap [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
-  turnstile.py worker --kind normal|short [--ram GIB] --max MINUTES --owner NAME -- COMMAND...
-  turnstile.py selftest [--report PATH]
-  (run, cap and worker also take --flatpak, Linux only, before the --)
-
-State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\turnstile on Windows; TURNSTILE_STATE overrides). Settings: turnstile.json beside this script
-(TURNSTILE_CONFIG overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY
+State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\\turnstile on Windows; TURNSTILE_STATE overrides). Settings: turnstile.json
+beside this script (TURNSTILE_CONFIG overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY
 overrides). The GPU lock is advisory (an flock; on Windows a file opened with no sharing): it binds only processes
 that use Turnstile.
 Records are replaced whole (a temporary file renamed into place), so a reader never sees part of one. `status` only
@@ -82,7 +82,8 @@ until a new job replaces it, and waiting jobs remove tickets whose launcher has 
 A job waiting to start says why on its terminal and in a record in STATE/waiting/, which `status` shows (a record whose
 job has gone is left out, and removed by the next job that begins to wait). A GPU job's ticket, on which the order of
 the queue rests, is written once and never again. A job given no --ram has the settings' cap (job_ram_gib, for workers
-worker_ram_gib), and its waiting line says so.
+worker_ram_gib), and its waiting line says so. A job that could never start here (no nvidia-smi for a GPU job, more GPU
+memory than the card has, a cap and reserve above the machine's whole memory) is refused before it is queued.
 Exit status: the command's own (128 plus the signal number when a signal ended it, so 137 when its memory cap stopped
 it; on Linux, when the cap stops only a process it left behind, after it has ended, its own status stays, and the
 terminal and the log say the cap was reached; on Windows, 137 only when Windows reports the cap), 2 for a refused
@@ -95,6 +96,7 @@ import argparse
 import contextlib
 import ctypes
 import datetime as dt
+import functools
 import hashlib
 import json
 import math
@@ -106,9 +108,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 SYSTEM = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux" if sys.platform.startswith("linux") else sys.platform)
 if SYSTEM != "windows":
@@ -160,8 +163,29 @@ def now() -> dt.datetime:
     return dt.datetime.now().astimezone()
 
 
+def utc_now() -> str:
+    """The time a job begins to wait, in UTC whatever its time zone: the queue is ordered by this text."""
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
+
+
+@functools.cache
+def json_file(path: Path) -> dict:
+    """The settings or the registry, read once, so a later edit reaches later jobs only; a byte order mark, which some
+    editors on Windows write, is passed over."""
+    found = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(found, dict):
+        raise ValueError("it holds no JSON object")
+    return found
+
+
 def config() -> dict:
-    return json.loads(CONFIG.read_text(encoding="utf-8"))
+    cfg = json_file(CONFIG)
+    for w in cfg.get("windows", []):
+        try:
+            str(w["name"]), dt.time.fromisoformat(w["start"]), dt.time.fromisoformat(w["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f'a window needs a name, and a start and an end such as "05:55": {json.dumps(w)}') from None
+    return cfg
 
 
 def log(event: str, **fields) -> None:
@@ -348,8 +372,10 @@ def gpu_memory() -> dict:
             parts = [x.strip() for x in line.split(",")]
             if len(parts) >= 3 and parts[0].isdigit():
                 # A process name can itself contain commas (a browser's command line), so the memory is the last field.
-                name = ",".join(parts[1:-1]).strip().split()
-                procs.append({"pid": int(parts[0]), "name": os.path.basename(name[0]) if name else "?",
+                name = ",".join(parts[1:-1]).strip()
+                # On Windows it is a path, which can hold spaces; elsewhere the program's words may follow it.
+                name = PureWindowsPath(name).name if SYSTEM == "windows" else os.path.basename((name.split() or [""])[0])
+                procs.append({"pid": int(parts[0]), "name": name or "?",
                               "mib": int(parts[-1]) if parts[-1].isdigit() else None})
         return {"total": total, "used": used, "free": free, "procs": procs}
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
@@ -364,9 +390,23 @@ def available_gib() -> float | None:
             return (win32() if SYSTEM == "windows" else reader()).available_gib()
         except OSError:
             return None
+    return meminfo_gib("MemAvailable")
+
+
+def total_gib() -> float | None:
+    """The machine's whole memory in GiB; None when it cannot be read."""
+    if SYSTEM in ("windows", "macos"):
+        try:
+            return (win32() if SYSTEM == "windows" else reader()).total_gib()
+        except OSError:
+            return None
+    return meminfo_gib("MemTotal")
+
+
+def meminfo_gib(field: str) -> float | None:
     try:
         for line in MEMINFO.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
+            if line.startswith(f"{field}:"):
                 return int(line.split()[1]) / (1 << 20)
     except (OSError, ValueError, IndexError):
         pass
@@ -396,6 +436,47 @@ def ram_cap(a, cfg: dict, default_key: str) -> tuple[float | None, str]:
     if not 0 < ram <= top:
         return None, f"--ram must be above 0 and at most {top:g} GiB, so the rest stays free for the desktop and the agents"
     return ram, ""
+
+
+def never_starts(cfg: dict, ram: float, cap_from: str, mem: int | None) -> str | None:
+    """Why this job could never start here, whatever ends or frees memory, or None: it would wait without end, and a GPU
+    job would keep every GPU job behind it waiting too. cap_from names what set its RAM cap; mem is a GPU job's --mem. A
+    reading that fails refuses nothing, except that of the GPU where nvidia-smi is not there at all."""
+    mac_gpu = SYSTEM == "macos" and mem is not None  # there a GPU job's --mem counts towards its RAM
+    if mem is not None and not mac_gpu:
+        gpu, margin = gpu_memory(), cfg.get("memory_margin_mib", 512)
+        if gpu["free"] is None and shutil.which(SMI) is None:
+            return f"run needs an NVIDIA card and {SMI}, which was not found; for a job without the GPU use cap"
+        if gpu.get("total") is not None and mem + margin > gpu["total"]:
+            return (f"--mem {mem} and the margin of {margin} MiB (memory_margin_mib) are more than the card's {gpu['total']} "
+                    "MiB; give a smaller --mem")
+    total, reserve = total_gib(), cfg.get("ram_reserve_gib", 12)
+    if total is not None and ram + (mem / 1024 if mac_gpu else 0) + reserve > total:
+        return (f"a cap of {ram:g} GiB ({cap_from}){f', --mem {mem} MiB' if mac_gpu else ''} and the reserve of {reserve:g} GiB "
+                f"(ram_reserve_gib) are more than this machine's {total:.1f} GiB; give a smaller --ram, or lower the settings "
+                f"in {CONFIG}")
+    return None
+
+
+def state_problem() -> str | None:
+    """Why the state folder cannot be made or written, or None."""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=STATE):
+            return None
+    except OSError as error:
+        return f"{STATE}: {error.strerror or error}; if an agent's sandbox blocks it, run Turnstile outside the sandbox"
+
+
+def refuse_start(a, cfg: dict, ram: float, default_key: str, mem: int | None = None) -> bool:
+    """The last refusals before anything is queued."""
+    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
+        return True
+    cap_from = "--ram" if a.ram is not None else f"the settings default {default_key}"
+    why = never_starts(cfg, ram, cap_from, mem) or state_problem()
+    if why:
+        say(f"refused: {why}")
+    return bool(why)
 
 
 def machine_threads() -> int | None:
@@ -620,9 +701,10 @@ def groups_problem(cfg: dict) -> str | None:
         return None if adopt_orphans() else "memory groups are off and the kernel refused to let Turnstile adopt the job's processes"
     if cpu_quota() is None:
         return "the processor's thread count cannot be read, so the job's processor limit cannot be set"
+    # The job's own command line, so a systemd that does not know one of its settings is found here, not after the wait.
+    command, _unit = grouped(cfg, f"turnstile-check-{time.time_ns()}-{os.getpid()}", 1 / 16, NOOP)
     try:
-        r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "--", *NOOP],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run([command[0], "--collect", *command[1:]], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"systemd-run cannot start: {exc}"
     return None if r.returncode == 0 else f"systemd-run failed: {r.stderr.strip()[:200] or r.returncode}"
@@ -631,8 +713,11 @@ def groups_problem(cfg: dict) -> str | None:
 def refuse_without_group(cfg: dict) -> bool:
     why = groups_problem(cfg)
     if why:
-        print(f"turnstile: refused: no memory group for the job ({why}). Stop and say so (stop condition); "
-              "do not start the job outside Turnstile instead.", file=sys.stderr)
+        way_out = (" Without a systemd user session, or with systemd older than 253, the machine's owner can set "
+                   '"memory_groups": false in the settings; jobs then have no memory cap and no processor limit.'
+                   if LAYER == "linux" and cfg.get("memory_groups", True) else "")
+        print(f"turnstile: refused: no memory group for the job ({why}). Do not start the job without Turnstile. If an "
+              f"agent's sandbox blocks it, run Turnstile outside the sandbox.{way_out}", file=sys.stderr)
     return bool(why)
 
 
@@ -757,7 +842,7 @@ def waiting_record(jid: str, kind: str, a, ram: float) -> tuple[Path, dict]:
     decides a start does, so it can replace none of them, even where the folder is a link to theirs."""
     return STATE / "waiting" / f"{jid}.wait", {
         "id": jid, "kind": kind, "owner": a.owner, "pid": os.getpid(), "pid_started": proc_start(os.getpid()), "ram_gib": ram,
-        "ram_default": a.ram is None, "max_minutes": a.max, "enqueued_at": now().isoformat(timespec="microseconds")}
+        "ram_default": a.ram is None, "max_minutes": a.max, "enqueued_at": utc_now()}
 
 
 def note_wait(path: Path, record: dict, reason: str) -> None:
@@ -944,9 +1029,12 @@ def wait_until_ended(child: subprocess.Popen, unit: str | None, record: dict) ->
 # restores, and LC_CTYPE as Turnstile has it), writes "S" on the descriptor it is given, and execs the job; that
 # descriptor closes on the exec, and a failed exec writes why on it first. So Turnstile knows whether the job started,
 # and whether systemd-run started the step at all. The signals are the list CPython's own subprocess.py restores
-# (restore_signals), SIGXFZ beside SIGXFSZ as CPython has them; each is set only where the signal module has it.
+# (restore_signals), SIGXFZ beside SIGXFSZ as CPython has them; each is set only where the signal module has it. The
+# job's words come with % as %25 and $ as %24, and are turned back here: systemd-run replaces ${NAME}, $NAME and $$ in the
+# words it is given (with --scope from systemd 258 on), so this text holds no dollar sign either.
 EXEC_STEP = """import _signal, os, sys
 fd, ctype = int(sys.argv[1]), sys.argv[2]
+command = [word.replace("%24", chr(36)).replace("%25", "%") for word in sys.argv[3:]]
 for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
     if hasattr(_signal, name):
         _signal.signal(getattr(_signal, name), _signal.SIG_DFL)
@@ -957,9 +1045,9 @@ else:
 os.set_inheritable(fd, False)
 os.write(fd, b"S")
 try:
-    os.execvp(sys.argv[3], sys.argv[3:])
+    os.execvp(command[0], command)
 except OSError as error:
-    os.write(fd, f"{error}: {sys.argv[3]!r}".encode("utf-8", "replace")[:500])
+    os.write(fd, f"{error}: {command[0]!r}".encode("utf-8", "replace")[:500])
     os._exit(127)
 """
 
@@ -968,7 +1056,8 @@ def with_exec_step(cmd: list[str], fd: int) -> list[str]:
     """grouped()'s command with EXEC_STEP between systemd-run and the job, reporting on fd."""
     i = cmd.index("--")
     ctype = "=" + os.environ["LC_CTYPE"] if "LC_CTYPE" in os.environ else "-"
-    return [*cmd[:i + 1], sys.executable, "-I", "-S", "-c", EXEC_STEP, str(fd), ctype, *cmd[i + 1:]]
+    return [*cmd[:i + 1], sys.executable, "-I", "-S", "-c", EXEC_STEP, str(fd), ctype,
+            *(word.replace("%", "%25").replace("$", "%24") for word in cmd[i + 1:])]
 
 
 def exec_report(fd: int, unstarted: str = "its memory group could not be started") -> str | None:
@@ -997,6 +1086,20 @@ def refused_at_start(record: dict, error: BaseException | str) -> int:
     return 2
 
 
+def terminal_reaches(pid: int) -> bool:
+    """Whether a Ctrl+C in Turnstile's terminal goes to this process directly (it is in the foreground group there)."""
+    try:
+        tty = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return os.tcgetpgrp(tty) == os.getpgid(pid)
+    except OSError:
+        return False
+    finally:
+        os.close(tty)
+
+
 def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None = None, keep: tuple[int, ...] = (),
               on_start=None, on_overrun=None) -> int:
     """Run the job and return its exit status once all its processes have ended. keep passes lock descriptors to the
@@ -1014,7 +1117,7 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
     def forward(signum, _frame):
         if child is None:
             pending.append(signum)
-        else:
+        elif not (signum == signal.SIGINT and terminal_reaches(child.pid)):  # a second one would cut off its clean end
             signal_job(child, unit, signum)
 
     signal.signal(signal.SIGTERM, forward)
@@ -1121,18 +1224,18 @@ def cmd_run(a) -> int:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
     if a.cls == "research":
-        ok, why = research_ok(a.project, json.loads(REGISTRY.read_text(encoding="utf-8")))
+        ok, why = research_ok(a.project, json_file(REGISTRY))
         if ok and not a.task:
-            ok, why = False, "the research class needs --task naming the packet or task that puts this job in the project's approved scope"
+            ok, why = False, "the research class needs --task naming the task this job belongs to"
         if not ok:
             print(f"turnstile: refused: {why}", file=sys.stderr)
             return 2
-    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
+    if refuse_start(a, cfg, ram, "job_ram_gib", a.mem):
         return 2
     (STATE / "queue").mkdir(parents=True, exist_ok=True)
     t = {"id": f"{time.time_ns()}-{os.getpid()}", "class": a.cls, "project": a.project, "task": a.task, "mem_mib": a.mem,
          "ram_gib": ram, "ram_default": a.ram is None, "max_minutes": a.max, "owner": a.owner, "pid": os.getpid(),
-         "pid_started": proc_start(os.getpid()), "enqueued_at": now().isoformat(timespec="microseconds"),
+         "pid_started": proc_start(os.getpid()), "enqueued_at": utc_now(),
          "command": " ".join(a.command)[:200]}
     hint = ram_hint(a, "job_ram_gib")
     wait, waiter = waiting_record(t["id"], "gpu", a, ram)
@@ -1226,7 +1329,7 @@ def cmd_cap(a) -> int:
     if ram is None:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
-    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
+    if refuse_start(a, cfg, ram, "job_ram_gib"):
         return 2
     jid = f"{time.time_ns()}-{os.getpid()}"
     wait, waiter = waiting_record(jid, "cap", a, ram)
@@ -1288,7 +1391,7 @@ def cmd_worker(a) -> int:
     if ram is None:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
-    if refuse_without_flatpak(a, cfg) or refuse_without_group(cfg):
+    if refuse_start(a, cfg, ram, "worker_ram_gib"):
         return 2
     n = cfg.get("normal_slots", 6) if a.kind == "normal" else cfg.get("short_slots", 2)
     (STATE / "slots").mkdir(parents=True, exist_ok=True)
@@ -1388,6 +1491,29 @@ def cmd_worker(a) -> int:
         time.sleep(cfg.get("poll_seconds", 5))
 
 
+def is_the_job_s(record: dict, pid: int) -> bool:
+    """Whether a process the GPU names belongs to this job: its own process or Turnstile, one in its memory group, or
+    without one in its session. On Windows only the first two can be told."""
+    if pid in (record.get("pid"), record.get("child_pid")):
+        return True
+    if record.get("scope"):
+        group = cgroup_of(pid)
+        return group is not None and f"{record['scope']}.scope" in group.parts
+    try:
+        return (session := job_session(record)) is not None and os.getsid(pid) == session
+    except OSError:
+        return False
+
+
+def local_time(text: str) -> str:
+    """A record's time as status prints it: local, to the second; a text that is no time as it stands."""
+    try:
+        text = dt.datetime.fromisoformat(text).astimezone().isoformat()
+    except (ValueError, OverflowError, OSError):
+        pass
+    return text[:19]
+
+
 def told(record: dict, key: str) -> str:
     """A record's field as status prints it; "unknown" when the record lacks it (record_state asks only for a pid)."""
     return "unknown" if record.get(key) is None else str(record[key])
@@ -1442,11 +1568,11 @@ def cmd_status(_a) -> int:
     # A ticket's reason comes only from its own launcher's record: the same id and the same process.
     reasons = {(r["id"], r["pid"], str(r.get("pid_started"))): r.get("waiting_for") for r in waits if r["kind"] == "gpu"}
     print(f"Waiting: {len(queue)}" + "".join(f"\n  {i + 1}. {t['owner']} ({t['class']}{', ' + t['project'] if t.get('project') else ''}), "
-                                              f"{t['mem_mib']} MiB, {t['max_minutes']} min, queued {t['enqueued_at'][:19]}"
+                                              f"{t['mem_mib']} MiB, {t['max_minutes']} min, queued {local_time(t['enqueued_at'])}"
                                               f"{wait_note({**t, 'waiting_for': reasons.get((t['id'], t['pid'], str(t.get('pid_started'))))})}" for i, t in enumerate(queue)))
     others = [r for r in waits if r["kind"] != "gpu"]
     print(f"Waiting without GPU: {len(others)}" + "".join(
-        f"\n  {told(r, 'owner')} ({r['kind']}), {told(r, 'max_minutes')} min, queued {told(r, 'enqueued_at')[:19]}{wait_note(r)}"
+        f"\n  {told(r, 'owner')} ({r['kind']}), {told(r, 'max_minutes')} min, queued {local_time(told(r, 'enqueued_at'))}{wait_note(r)}"
         for r in others))
     w = window_block(now(), cfg.get("windows", []), 0, "other")
     nxt = window_block(now(), cfg.get("windows", []), 24 * 60, "other")
@@ -1456,10 +1582,11 @@ def cmd_status(_a) -> int:
     if mem["free"] is None:
         print("GPU memory: cannot be read")
     else:
-        mine = {p for p in (holder.get("child_pid"), holder.get("pid")) if is_pid(p)} if holder else set()
-        outside = [p for p in mem["procs"] if p["pid"] not in mine]
-        print(f"GPU memory: {mem['used']} of {mem['total']} MiB used, {mem['free']} free; outside Turnstile: "
-              + (", ".join(f"{p['name']} {p['mib']} MiB" for p in outside) or "none"))
+        outside = [p for p in mem["procs"] if not (holder and is_the_job_s(holder, p["pid"]))]
+        unsure = " (may include the running job's own)" if SYSTEM == "windows" and holder and outside else ""
+        print(f"GPU memory: {mem['used']} of {mem['total']} MiB used, {mem['free']} free; outside Turnstile{unsure}: "
+              + (", ".join(f"{p['name']} " + ("(memory not given)" if p["mib"] is None else f"{p['mib']} MiB") for p in outside)
+                 or "none"))
     avail = available_gib()
     print("RAM: " + (f"{avail:.1f} GiB available, {cfg.get('ram_reserve_gib', 12):g} GiB kept in reserve" if avail is not None else "cannot be read"))
     capped, broken = [], []
@@ -1853,6 +1980,13 @@ def wait_for_job(record: dict, held: dict) -> None:
         time.sleep(0.2)
 
 
+def wait_in_steps(child: subprocess.Popen) -> int:
+    """child.wait(), half a second at a time: on Windows Python handles a signal, such as a Ctrl+C, only between waits."""
+    while True:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return child.wait(timeout=0.5)
+
+
 def step_result(path: Path, token: str) -> dict | None:
     """The internal step's result for this job, or None when there is none or it is not one the step writes: a JSON
     object carrying this job's token, with a refusal's text (not empty), or an exit status (an integer) and the cap's
@@ -1943,9 +2077,9 @@ def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple
         timer = threading.Timer(max_minutes * 60, overrun)
         timer.daemon = True
         timer.start()
-        code = child.wait()
+        code = wait_in_steps(child)
     finally:
-        child.wait()
+        wait_in_steps(child)
         wait_for_job(record, held)
         finished.set()
         if timer:
@@ -2453,8 +2587,12 @@ class MacReader:
         return value.value
 
     def available_gib(self) -> float | None:
-        total, level = self.sysctl("hw.memsize", ctypes.c_uint64), self.sysctl("kern.memorystatus_level", ctypes.c_uint32)
-        return None if not total or level is None else total * level / 100 / GIB
+        total, level = self.total_gib(), self.sysctl("kern.memorystatus_level", ctypes.c_uint32)
+        return None if total is None or level is None else total * level / 100
+
+    def total_gib(self) -> float | None:
+        total = self.sysctl("hw.memsize", ctypes.c_uint64)
+        return total / GIB if total else None
 
 
 class BasicLimit(ctypes.Structure):
@@ -2582,10 +2720,13 @@ class Win32:
         finally:
             self.close(h)
 
-    def available_gib(self) -> float | None:
+    def available_gib(self, field: str = "ullAvailPhys") -> float | None:
         status = MemoryStatusEx()
         status.dwLength = ctypes.sizeof(MemoryStatusEx)
-        return status.ullAvailPhys / GIB if self.k.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+        return getattr(status, field) / GIB if self.k.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+
+    def total_gib(self) -> float | None:
+        return self.available_gib("ullTotalPhys")
 
     def create_job(self, name: str):
         job = self.k.CreateJobObjectW(None, name)
@@ -2702,7 +2843,6 @@ def cmd_selftest(a) -> int:
     stopped with 137; busy threads get about half the machine; a job outlives its killed launcher and keeps its slot;
     a short run that ignores the polite stop is ended after the grace; status reads the machine. Prints a report
     (JSON), saved with --report; exit 0 when every check passes. For a real Windows or macOS machine, or a runner."""
-    import tempfile
     root = Path(tempfile.mkdtemp(prefix="turnstile-selftest-"))
     base = {"normal_slots": 1, "short_slots": 1, "short_max_minutes": 15, "poll_seconds": 0.2, "memory_margin_mib": 0,
             "memory_groups": True, "job_ram_gib": 0.5, "worker_ram_gib": 0.5, "ram_cap_max_gib": 44,
@@ -2795,9 +2935,10 @@ def main(argv=None) -> int:
     h.add_argument("--note", default="")
     sub.add_parser("release")
     r = sub.add_parser("run")
-    r.add_argument("--class", dest="cls", choices=list(RANK), required=True)
-    r.add_argument("--project")
-    r.add_argument("--task", help="research class: the packet or task that puts the job in the project's approved scope")
+    r.add_argument("--class", dest="cls", choices=list(RANK), required=True, help="other for ordinary jobs; research goes "
+                   "before it (needs --project and --task), scheduled before both")
+    r.add_argument("--project", help="research class: the project's id in registry.json")
+    r.add_argument("--task", help="research class: the task this job belongs to")
     r.add_argument("--mem", type=int, required=True, help="GPU memory the job needs, MiB")
     c = sub.add_parser("cap")
     w = sub.add_parser("worker")
@@ -2816,7 +2957,7 @@ def main(argv=None) -> int:
                        "bus and nothing else; no protection against a program that sets out to leave the job)")
         p.add_argument("--ram", type=float, help="the job's RAM cap, GiB (default from the settings)")
         p.add_argument("--max", type=float, required=True, help="declared maximum run time, minutes")
-        p.add_argument("--owner", required=True)
+        p.add_argument("--owner", required=True, help="who started the job, as status shows it")
         p.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     if a.cmd in ("_job", "_flatpak-job") and a.command[:1] == ["--"]:
@@ -2834,9 +2975,24 @@ def main(argv=None) -> int:
                      "can wait on this system")  # the bound as compared: Python's own text for the float
         if a.cmd == "run" and not is_number(a.mem, whole=True):  # what a ticket holds (tickets)
             ap.error("--mem must be a whole number of MiB, 0 or more, within a float's range")
-        if shutil.which(a.command[0]) is None and not (SYSTEM == "windows" and windows_finds(a.command[0])):
-            print(f"turnstile: refused: the command {a.command[0]!r} cannot be found or run; check its name and PATH",
-                  file=sys.stderr)
+        name = a.command[0]
+        found, by_windows = shutil.which(name), SYSTEM == "windows" and windows_finds(name)
+        if found is None and not by_windows:
+            print(f"turnstile: refused: the command {name!r} cannot be found or run; check its name and PATH", file=sys.stderr)
+            return 2
+        if SYSTEM == "windows" and not by_windows and (kind := found[-4:].lower()) in (".cmd", ".bat"):
+            print(f"turnstile: refused: {name} is a {kind} file, which Windows does not start by that name; start it with: "
+                  f"-- cmd /c {name} ...", file=sys.stderr)
+            return 2
+    if a.cmd in ("status", "run", "cap", "worker"):
+        file = CONFIG
+        try:
+            config()
+            if a.cmd == "run" and a.cls == "research":
+                file = REGISTRY
+                json_file(file)
+        except (OSError, ValueError) as error:
+            say(f"refused: {file}: {getattr(error, 'strerror', None) or error}")
             return 2
     return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker,
             "selftest": cmd_selftest, "_job": cmd_job,
