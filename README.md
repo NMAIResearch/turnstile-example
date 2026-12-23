@@ -15,7 +15,7 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
 2. `python3 turnstile.py selftest` checks the caps on your machine with small jobs of its own, in about half a minute.
    Its first check fills a capped job with 256 MiB on purpose, and on Linux the kernel then stops that job. The check
    asks systemd not to count this as a failure, so a desktop that reports such failures, as KDE's does, should show no
-   notice of it.
+   notice of it. The checks use settings of their own. If yours would refuse your jobs, its report says so under `notes`.
 3. Fit the settings to your memory. A job starts only when its cap and the reserve are free together. The shipped caps
    (8 GiB) and reserve (12 GiB) ask for 20 GiB available, which suits a machine with 32 GiB or more: then go on with the
    first job. With 16 GiB, copy `turnstile.json` to `my-settings.json` and try `"ram_reserve_gib": 3` there, and 4 for
@@ -75,12 +75,20 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
    probably does not match: one more reason for the script the block asks for.
 
    **Claude Code** in a terminal needs nothing, unless its sandbox is on (`/sandbox`): then Turnstile has to run outside
-   that too. Put this, with the same path, into `~/.claude/settings.json`. If the file already has settings, put these
-   inside its outer `{ }`, not a second block.
+   that too. Put this, with the same path, into `~/.claude/settings.json`:
 
    ```json
-   {"sandbox": {"excludedCommands": ["python3 /full/path/turnstile.py *"]}}
+   {
+     "sandbox": {
+       "excludedCommands": ["python3 /full/path/turnstile.py *"]
+     }
+   }
    ```
+
+   If the file already has settings, do not paste the whole block. If it has a `"sandbox"` part, put only the line with
+   `"excludedCommands"` into that part. If it has none, put the `"sandbox"` part, without the outer `{ }`, inside the
+   file's own. Put a comma after each entry but the last. If there is an `"excludedCommands"` already, add the text in
+   quotes to its list.
 
    Here too the agent can then run any command outside the sandbox through Turnstile, and whether you are asked first is
    up to your permission settings.
@@ -139,7 +147,7 @@ job handles it (see "Flatpak programs").
 
 On Linux with systemd 262, on 23 December 2026, under each of Python 3.15.3, 3.14.8, 3.13.14, 3.12.13 and 3.11.15: of
 the 176 tests of `tests/test_turnstile.py` 175 ran and passed and one was skipped, the opt-in out-of-memory test; of the
-218 of `tests/test_platforms.py` 212 ran and passed and six were skipped, which need Windows or macOS. The self-test
+220 of `tests/test_platforms.py` 214 ran and passed and six were skipped, which need Windows or macOS. The self-test
 passed under Python 3.14.8. Windows and macOS: see below.
 
 ## Settings (`turnstile.json`)
@@ -159,9 +167,10 @@ window shut, Task Scheduler task names on Windows and launchd labels on macOS):
 
 `TURNSTILE_CONFIG` points at another settings file (the tests check the shipped one, so change a copy);
 `TURNSTILE_STATE` moves the state from `~/.local/state/turnstile` (`%LOCALAPPDATA%\turnstile` on Windows). Each state
-folder is a queue of its own, so every agent has to reach the same one: give a whole path, or one that begins with `~`.
-A path that depends on the working folder is refused, and an empty value counts as none. The last line of `status` names
-the folder it read; the line before it names settings it does not know, such as one with a typing mistake.
+folder is a queue of its own, so every agent has to reach the same one: give a whole path, or one that begins with `~/`
+for your own home folder. Any other path is refused, and an empty value counts as none. The last line of `status` names
+the folder it read. If the settings hold a name that Turnstile does not know, such as one with a typing mistake,
+`status` says so in the line before, and `selftest` in its report; the other commands pass over it without a word.
 
 ## Registry (`registry.json`)
 
@@ -356,7 +365,7 @@ is. This was tried with ordinary commands in its place, never with a real Flatpa
 
 - An agent with a home folder of its own (another user, a container, a changed `HOME`) has a state folder of its own and
   so a queue of its own: two GPU jobs can then run at once. The last line of `status` shows which folder it read; give
-  every agent the same `TURNSTILE_STATE`.
+  every agent the same whole path in `TURNSTILE_STATE`, not one that begins with `~`, which is each one's own home.
 - Turnstile asks systemd for the caps and refuses when systemd refuses. It does not read back whether the kernel keeps
   them; `selftest` does, for the memory and the processor.
 - Advisory: the GPU lock and the slots bind only processes started through Turnstile. `status` shows other GPU users,
@@ -444,9 +453,8 @@ python3 turnstile.py selftest --report selftest.json
 ## Changes in the version of 23 December 2026
 
 - **One queue from every folder.** With `TURNSTILE_STATE` written as `~/folder` in quotes, as a relative path or left
-  empty, each working folder had a queue of its own, and two GPU jobs ran at once. `~` now means the home folder, an
-  empty value counts as none, and a path that depends on the working folder is refused, for `status`, `hold` and
-  `release` too.
+  empty, each working folder had a queue of its own, and two GPU jobs ran at once. `~/` now means your home folder, an
+  empty value counts as none, and any other path that is not whole is refused, for `status`, `hold` and `release` too.
 - **On Linux with systemd 258 or newer** (`systemd-run --version`), jobs with `${NAME}` in their words may have run with
   empty values, and still reported success: `systemd-run` replaced `${NAME}`, `$NAME` as a whole word, and `$$`. Every
   word now reaches the job as written.
@@ -457,8 +465,8 @@ python3 turnstile.py selftest --report selftest.json
   The line names a setting of the wrong kind, such as a number in quotes, or `"false"` in quotes for `memory_groups`,
   which counted as true. A settings file saved with a byte order mark works.
 - `status` says when memory groups are off, so that jobs have no caps, and names settings that have no effect and its
-state
-  folder. `selftest` refuses settings that a job would be refused for.
+  state folder. `selftest` refuses a settings file that cannot be read or holds a value of the wrong kind, as a job does,
+  and its report says when a job that gives no `--ram` would be refused.
 - The self-test's memory check no longer leaves a failed memory group behind, which a desktop such as KDE's reports.
 - The check of the memory groups before a job waits asks for all four settings a job gets, and its refusal says what to
   do.
@@ -469,7 +477,7 @@ state
 - On Windows (not yet tried there) a `.cmd` or `.bat` file given by its bare name is refused before the wait, with the
   way that works, and Turnstile handles a Ctrl+C while a job runs.
 - `status` no longer lists the running job's own GPU programs as outside Turnstile (on Windows it still does, and says
-so).
+  so).
 - Agents in different time zones, or the hour when summer time ends, no longer turn the queue round. Change the file
   while no job waits: tickets of the version before carry local times.
 - The README starts with the first run and what to tell your agents. Older reads and runs are in `REVIEW_HISTORY.md`.
@@ -495,7 +503,9 @@ can make another job's read of it fail for a moment, and the order of the queue 
 ## Review status
 
 Before release, Gemini 4 Neon, a model of Google, read the changes in this version without running them, and then the
-mends that followed from its reading. `OPEN_FINDINGS.md` has what is left.
+mends that followed from its reading. Its last points were mended after that and not read again. Its first answer was cut
+off after a summary and one finding, and neither time did it have the whole program or the tests' logs.
+`OPEN_FINDINGS.md` has what is left.
 
 The read before that was of the version of 22 December 2026: that day an OpenAI GPT-6.3-Astra model read what that
 version changed, with the maker's own account of the tests. It ran nothing, and it did not have the rest of the program,

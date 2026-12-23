@@ -38,6 +38,7 @@ import ctypes
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import pathlib
 import shutil
@@ -3590,7 +3591,7 @@ class RefusedAtOnce(unittest.TestCase):
     def test_a_state_folder_that_depends_on_the_working_folder_is_refused(self):
         """Fails on the version of 22 December 2026: each working folder had a queue of its own, so two GPU jobs ran at
         once, and a hold set in one folder was not seen in another."""
-        for state in ("queue", os.path.join(".", "queue"), os.path.join("~no-such-user-here", "queue"), " "):
+        for state in ("queue", os.path.join(".", "queue"), os.path.join("~no-such-user-here", "queue"), os.path.join("~root", "queue"), " "):
             self.env["TURNSTILE_STATE"] = state
             for args in (*self.COMMANDS, ["hold"], ["release"], ["selftest"]):
                 with self.subTest(state=state, command=args[0]):
@@ -3601,6 +3602,33 @@ class RefusedAtOnce(unittest.TestCase):
                     self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
                     self.assertTrue(r.stderr.startswith("turnstile: refused: TURNSTILE_STATE must be a whole path, not "), r.stderr)
                     self.assertEqual(list(here.iterdir()), [])
+
+    def test_only_the_user_s_own_home_folder_is_put_in_for_the_tilde(self):
+        """With Windows' own expanduser, which makes ~name a folder beside the user's own without asking whether there is
+        one: a wrong name would have been a queue of its own, and not refused."""
+        home = {"USERNAME": "alice", "USERPROFILE": "C:\\Users\\alice"}
+        for value, place in (("~nobody\\queue", "~nobody\\queue"), ("~nobody", "~nobody"), ("~\\queue", "C:\\Users\\alice\\queue"),
+                             ("~/queue", "C:\\Users\\alice/queue"), ("~", "C:\\Users\\alice")):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {**home, "TURNSTILE_STATE": value}), \
+                    mock.patch.object(turnstile, "SYSTEM", "windows"), mock.patch("os.path.expanduser", ntpath.expanduser):
+                self.assertEqual(turnstile.named("TURNSTILE_STATE", pathlib.Path("default")), pathlib.Path(place))
+
+    def test_the_self_test_names_settings_that_would_refuse_the_user_s_own_jobs(self):
+        """Its checks use settings of their own, so they pass also where every job of the user's is refused."""
+        fits = {"ram_reserve_gib": 3, "job_ram_gib": 4, "worker_ram_gib": 4}
+        cases = (({**fits, "purpose": "mine"}, []),
+                 ({}, ["with these settings a job that gives no --ram is refused, by job_ram_gib and worker_ram_gib: a cap of 8 GiB "]),
+                 ({**fits, "worker_ram_gib": 14}, ["with these settings a job that gives no --ram is refused, by worker_ram_gib: a cap of 14 "]),
+                 ({**fits, "job_ram_gib": 0}, ["with these settings a job that gives no --ram is refused, by job_ram_gib: "]),
+                 ({**fits, "ram_reserve_gb": 3}, ["Settings that Turnstile does not know, so without effect: ram_reserve_gb"]),
+                 ({**fits, "memory_groups": False}, [turnstile.NO_CAPS + "; this test switched the caps on for its own jobs only"]))
+        with mock.patch.object(turnstile, "total_gib", return_value=16.0):
+            for settings, notes in cases:
+                with self.subTest(settings=settings):
+                    said = turnstile.settings_notes(settings)
+                    self.assertEqual(len(said), len(notes), said)
+                    for one, start in zip(said, notes):
+                        self.assertTrue(one.startswith(start), one)
 
     def test_a_hold_set_in_one_folder_is_seen_from_another(self):
         """Fails on the version of 22 December 2026, for ~ and for an empty value."""

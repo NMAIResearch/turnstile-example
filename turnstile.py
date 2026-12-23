@@ -123,8 +123,13 @@ DEFAULT_STATE = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "turnstil
 
 
 def named(variable: str, default: Path) -> Path:
-    """The file or folder an environment variable names: ~ is the home folder, and an empty value is no value."""
-    return Path(os.path.expanduser(os.environ.get(variable) or default))
+    """The file or folder an environment variable names: ~ is the user's own home folder, and an empty value is no value.
+    ~name stays as it is: Windows would put in a folder beside the user's own, whether or not there is such a user."""
+    value = os.environ.get(variable)
+    if not value:
+        return default
+    own_home = value == "~" or value.startswith(("~/", "~\\") if SYSTEM == "windows" else "~/")
+    return Path(os.path.expanduser(value) if own_home else value)
 
 
 STATE = named("TURNSTILE_STATE", DEFAULT_STATE)  # main refuses a path that depends on the working folder
@@ -492,6 +497,28 @@ def never_starts(cfg: dict, ram: float, cap_from: str, mem: int | None) -> str |
                 f"(ram_reserve_gib) are more than this machine's {total:.1f} GiB; give a smaller --ram, or lower the settings "
                 f"in {CONFIG}")
     return None
+
+
+def unknown_settings(cfg: dict) -> str:
+    """The names in the settings that Turnstile does not know, such as one with a typing mistake, in a line; or nothing."""
+    unknown = sorted(set(cfg) - SETTINGS)
+    return f"Settings that Turnstile does not know, so without effect: {', '.join(unknown)}" if unknown else ""
+
+
+def settings_notes(cfg: dict) -> list[str]:
+    """What selftest says of the user's settings, as its checks run with settings of their own and pass whatever these are:
+    jobs without caps, names without effect, and a job that gives no --ram refused on this machine."""
+    notes = [f"{NO_CAPS}; this test switched the caps on for its own jobs only"] if not cfg.get("memory_groups", True) else []
+    if unknown := unknown_settings(cfg):
+        notes.append(unknown)
+    refused = {}
+    for key in ("job_ram_gib", "worker_ram_gib"):
+        ram, why = ram_cap(argparse.Namespace(ram=None), cfg, key)
+        if why := why or never_starts(cfg, ram, f"the settings default {key}", None):
+            refused[key] = why
+    if refused:
+        notes.append(f"with these settings a job that gives no --ram is refused, by {' and '.join(refused)}: {next(iter(refused.values()))}")
+    return notes
 
 
 def state_problem() -> str | None:
@@ -1672,8 +1699,8 @@ def cmd_status(_a) -> int:
     if unread_steps := [p for p in steps if record_state(p)[0] == "unreadable"]:
         print(f"Step records that cannot be read: {len(unread_steps)}" + "".join(
             f"\n  {p.name}: {p}; the recovery cannot use it, so remove it once its job has ended" for p in unread_steps))
-    if unknown := sorted(set(cfg) - SETTINGS):
-        print(f"Settings that Turnstile does not know, so without effect: {', '.join(unknown)}")
+    if unknown := unknown_settings(cfg):
+        print(unknown)
     print(f"State folder (each one is a queue of its own): {STATE}")
     return 0
 
@@ -2924,8 +2951,8 @@ def cmd_selftest(a) -> int:
     me, py, threads = [sys.executable, str(Path(__file__).resolve())], sys.executable, machine_threads() or 1
     report = {"system": SYSTEM, "layer": LAYER, "platform": sys.platform, "python": sys.version.split()[0],
               "threads": machine_threads(), "available_gib": available_gib(), "checks": []}
-    if not config().get("memory_groups", True):
-        report["note"] = f"{NO_CAPS}; this test switched the caps on for its own jobs only"
+    if notes := settings_notes(config()):
+        report["notes"] = notes
 
     def check(name: str, ok: bool, **facts) -> None:
         report["checks"].append({"check": name, "pass": bool(ok), **facts})
