@@ -1324,10 +1324,44 @@ class Process(unittest.TestCase):
                 out, _code = self.ctrl_c(*command)
                 self.assertIn("stopped", out)
 
+    def test_two_gpu_jobs_started_in_two_folders_run_one_after_the_other(self):
+        """Fails on the version of 22 December 2026: with ~ in the setting, or an empty one, both ran at once."""
+        for number, state in enumerate(("~/queue", "")):
+            home, events = self.tmp / f"home{number}", self.tmp / f"events{number}"
+            home.mkdir()
+            self.events = events
+            env = {**self.env, "HOME": str(home), "TURNSTILE_STATE": state}
+            jobs = []
+            for name in ("one", "two"):
+                folder = self.tmp / f"{name}{number}"
+                folder.mkdir()
+                jobs.append(subprocess.Popen([sys.executable, str(TOOL), "run", "--class", "other", "--mem", "100", "--max", "5",
+                                              "--owner", name, *self.script(name, 0.6)], cwd=folder, env=env,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                self.addCleanup(self.reap, jobs[-1])
+            with self.subTest(state=state):
+                self.assertEqual([p.wait(timeout=60) for p in jobs], [0, 0])
+                self.assertEqual([line.split()[0] for line in events.read_text().splitlines()], ["start", "end", "start", "end"])
+
 
 @unittest.skipUnless(groups_work(), "systemd-run --user --scope does not work here")
 class MemoryGroups(Process):
     groups = True
+
+    def test_the_self_test_s_memory_check_ends_in_137_and_leaves_no_failed_group(self):
+        """The kernel stops the job at its cap as always, but systemd does not close its group with the result oom-kill,
+        which a desktop reports. Fails on the versions before, whose check always did."""
+        own = pathlib.Path(tempfile.mkdtemp(prefix=turnstile.SELFTEST_FOLDER))
+        self.addCleanup(shutil.rmtree, own, True)
+        self.cfg = own / "memory.json"
+        self.write_config(**{turnstile.QUIET_CHECK: True})
+        grow = "import time\nb = []\nfor i in range(400):\n    b.append(bytearray(8 << 20)); time.sleep(0.01)\nprint('not stopped')"
+        r = subprocess.run([sys.executable, str(TOOL), "cap", "--ram", "0.125", "--max", "1", "--owner", "quiet", "--",
+                            sys.executable, "-I", "-c", grow], env={**self.env, "TURNSTILE_CONFIG": str(self.cfg)},
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 137, r.stderr)
+        self.assertNotIn("not stopped", r.stdout)
+        self.assertNotIn("reached its memory cap", r.stderr)  # which Turnstile says only on systemd's oom-kill
 
     def test_job_runs_in_its_own_group(self):
         out = shlex.quote(str(self.tmp / "cgroup"))

@@ -13,9 +13,9 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
    installed; you need Python 3, and on Linux a systemd user session (see "Requirements"). Run the commands below in
    that folder. On Windows write `py` or `python`, whichever starts Python there, in place of each `python3`.
 2. `python3 turnstile.py selftest` checks the caps on your machine with small jobs of its own, in about half a minute.
-   Its first check fills a capped job with 256 MiB on purpose. On Linux the kernel then stops that job, and your desktop
-   may show a notice that a program was closed because memory ran out. The check's cap reaches its own job only: a
-   notice that names another program is about something else.
+   Its first check fills a capped job with 256 MiB on purpose, and on Linux the kernel then stops that job. The check
+   asks systemd not to count this as a failure, so a desktop that reports such failures, as KDE's does, should show no
+   notice of it.
 3. Fit the settings to your memory. A job starts only when its cap and the reserve are free together. The shipped caps
    (8 GiB) and reserve (12 GiB) ask for 20 GiB available, which suits a machine with 32 GiB or more: then go on with the
    first job. With 16 GiB, copy `turnstile.json` to `my-settings.json` and try `"ram_reserve_gib": 3` there, and 4 for
@@ -23,10 +23,10 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
    Linux and macOS put this line into `~/.bashrc` or `~/.zshrc`:
 
    ```text
-   export TURNSTILE_CONFIG=/full/path/my-settings.json
+   export TURNSTILE_CONFIG="/full/path/my-settings.json"
    ```
 
-   On Windows run this once:
+   On Windows run this once (from Microsoft's documentation, not tried here):
 
    ```text
    setx TURNSTILE_CONFIG "C:\full\path\my-settings.json"
@@ -74,15 +74,21 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
    page on them, a line with a redirect, a variable or a wildcard in it is compared with the rule as a whole and so
    probably does not match: one more reason for the script the block asks for.
 
-   **Claude Code** needs nothing, unless its sandbox is on (`/sandbox`): then Turnstile has to run outside that too. Put
-   this, with the same path, into `~/.claude/settings.json`:
+   **Claude Code** in a terminal needs nothing, unless its sandbox is on (`/sandbox`): then Turnstile has to run outside
+   that too. Put this, with the same path, into `~/.claude/settings.json`. If the file already has settings, put these
+   inside its outer `{ }`, not a second block.
 
    ```json
    {"sandbox": {"excludedCommands": ["python3 /full/path/turnstile.py *"]}}
    ```
 
    Here too the agent can then run any command outside the sandbox through Turnstile, and whether you are asked first is
-   up to your permission settings. This is from Claude Code's documentation and was not tried in a session.
+   up to your permission settings.
+
+   In an unattended session (`claude -p`, the Agent SDK, a CI run or a cloud session) Claude Code also stops a
+   background command: after 30 minutes, or after 10 when the prompt is given to `claude -p` as text. The time a job
+   waits for its turn counts. Ask for more with the call's `timeout`, up to 2 hours. Both parts are from Claude Code's
+   documentation, read on 23 December 2026, and were not tried in a session.
 
 ## Use
 
@@ -115,11 +121,12 @@ job handles it (see "Flatpak programs").
 
 ## Requirements
 
-- Linux with a systemd user manager, and systemd 253 or newer for `OOMPolicy=` on scopes (Debian 12 has 252). Or set
-  `memory_groups` to `false`: jobs then have no memory caps and no processor limit. Turnstile adopts the processes a job
-  leaves behind (Linux `PR_SET_CHILD_SUBREAPER`) and starts each job in a session of its own, so it waits for all of
-  them before it lets the GPU or a slot go, and if Turnstile itself is killed the grant stays taken while any process of
-  that session lives. A job started this way has no controlling terminal.
+- Linux with a systemd user manager, and systemd 253 or newer for `OOMPolicy=` on scopes (Debian 12 has 252; an older
+  one was tried only with a stand-in). Or set `memory_groups` to `false`, without quotes: jobs then have no memory caps
+  and no processor limit. Turnstile adopts the processes a job leaves behind (Linux `PR_SET_CHILD_SUBREAPER`) and starts
+  each job in a session of its own, so it waits for all of them before it lets the GPU or a slot go, and if Turnstile
+  itself is killed the grant stays taken while any process of that session lives. A job started this way has no
+  controlling terminal.
 - Or Windows 8 or newer (for the processor limit), or macOS. With `memory_groups` set to `false` there, jobs have no
   caps, but Turnstile still waits for every process of the job.
 - Python 3, tried under 3.11 to 3.15; standard library only.
@@ -131,8 +138,8 @@ job handles it (see "Flatpak programs").
   can keep its copies in Flatpak's own folder; then install the two packages.
 
 On Linux with systemd 262, on 23 December 2026, under each of Python 3.15.3, 3.14.8, 3.13.14, 3.12.13 and 3.11.15: of
-the 173 tests of `tests/test_turnstile.py` 172 ran and passed and one was skipped, the opt-in out-of-memory test; of the
-212 of `tests/test_platforms.py` 206 ran and passed and six were skipped, which need Windows or macOS. The self-test
+the 176 tests of `tests/test_turnstile.py` 175 ran and passed and one was skipped, the opt-in out-of-memory test; of the
+218 of `tests/test_platforms.py` 212 ran and passed and six were skipped, which need Windows or macOS. The self-test
 passed under Python 3.14.8. Windows and macOS: see below.
 
 ## Settings (`turnstile.json`)
@@ -151,7 +158,10 @@ window shut, Task Scheduler task names on Windows and launchd labels on macOS):
 ```
 
 `TURNSTILE_CONFIG` points at another settings file (the tests check the shipped one, so change a copy);
-`TURNSTILE_STATE` moves the state from `~/.local/state/turnstile` (`%LOCALAPPDATA%\turnstile` on Windows).
+`TURNSTILE_STATE` moves the state from `~/.local/state/turnstile` (`%LOCALAPPDATA%\turnstile` on Windows). Each state
+folder is a queue of its own, so every agent has to reach the same one: give a whole path, or one that begins with `~`.
+A path that depends on the working folder is refused, and an empty value counts as none. The last line of `status` names
+the folder it read; the line before it names settings it does not know, such as one with a typing mistake.
 
 ## Registry (`registry.json`)
 
@@ -200,10 +210,9 @@ projects, which the tests expect there: put your own in a copy and point `TURNST
   dies. If that slot's record cannot be written, the short run is stopped instead; a slot record that cannot be read
   keeps its slot taken until someone removes it, and `status` names it.
 - **Status** (`status`) shows the hold, the running job, the queue, windows, GPU memory and GPU users outside Turnstile,
-  available RAM, capped jobs and slots. A GPU program counts as the running job's when it is in the job's memory
-  group or, without one, in its session; Windows gives neither, so `status` there says that the list may include the
-  job's own. It only reads: it changes and removes nothing, so running it never affects a
-  grant.
+  available RAM, capped jobs and slots, and the state folder. A GPU program counts as the running job's when it is in
+  the job's memory group or, without one, in its session; Windows gives neither, so `status` there says that the list
+  may include the job's own. It only reads: it changes and removes nothing, so running it never affects a grant.
 - **A waiting job says why it waits,** on its own terminal and in `status`: a GPU job in the queue, a capped job or a
   worker under "Waiting without GPU", each with its memory cap and whether that cap is the settings' default. So a job
   that waits for memory because it named no cap can be told from one that waits its turn. `status` shows the last reason
@@ -237,16 +246,16 @@ code on every system.
 | Overrun notice | `notify-send` | a log line | `osascript` |
 | Flatpak programs (`--flatpak`) | kept in the job's scope | refused | refused |
 | State | `~/.local/state/turnstile` | `%LOCALAPPDATA%\turnstile` | `~/.local/state/turnstile` |
-| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last result here of 18 November 2026, three versions before this one (below) | **tested on GitHub's runners only**, last result here of 18 November 2026, three versions before this one (below) |
+| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last with the version of 22 December 2026 (below) | **tested on GitHub's runners only**, last with the version of 22 December 2026 (below) |
 
-"Tested on GitHub's runners only": the last result written down here is that of 18 November 2026, three versions before
-this one. On Windows, under Python 3.12 and 3.14, 123 of the 196 platform tests passed, 71 were skipped and two failed
-by a fault of the tests, mended since; on macOS, under Python 3.12, 179 passed and 17 were skipped, and under 3.14 no
-runner took the job. The self-test passed on both. The workflow starts at every push, so the repository's Actions page
-has the later results. Most of the Windows layer, and what the versions of December add, has been tried only on Linux,
-against stand-ins. Not yet tried on Windows: the refusal of a `.cmd` file by its bare name, a Ctrl+C while a job runs,
-and the names `status` gives GPU programs there. Neither layer has yet been used day to day on a workstation.
-`REVIEW_HISTORY.md` has the earlier runs and which test uses which stand-in.
+"Tested on GitHub's runners only": the version of 22 December 2026, the last before this one, passed the platform tests
+and the self-test there on three of four machines: Windows under Python 3.12 and 3.14, and macOS under 3.14. The fourth,
+macOS under 3.12, was never given a machine ("not acquired by Runner of type hosted even after multiple attempts"), so
+nothing ran and nothing failed there. The workflow starts at every push, so the repository's Actions page has the later
+results. Most of the Windows layer has been tried only on Linux, against stand-ins, and so has what this version adds.
+Not yet tried on Windows: the refusal of a `.cmd` file by its bare name, a Ctrl+C while a job runs, and the names
+`status` gives GPU programs there. Neither layer has yet been used day to day on a workstation. `REVIEW_HISTORY.md` has
+the earlier runs and which test uses which stand-in.
 
 `turnstile.py selftest` checks a machine's caps for real (a job past its memory cap, every thread busy, a
 launcher killed, a run that ignores the polite stop) and prints a report; `.github/workflows/platforms.yml` runs the
@@ -316,7 +325,8 @@ python3 turnstile.py cap --flatpak --ram 8 --max 30 --owner carol -- flatpak run
 
 With `--flatpak` the job's memory group holds three things: a small supervisor, a filtered session bus
 (`xdg-dbus-proxy`) and the job, which `bwrap` starts with that bus in place of the session bus and with the user
-manager's private socket folder hidden. `flatpak run` then finds no systemd to ask, and starts its program where it is.
+manager's private socket folder hidden. `flatpak run` should then find no systemd to ask, and start its program where it
+is. This was tried with ordinary commands in its place, never with a real Flatpak program.
 
 - **What the job reaches on the session bus:** the keyring, by a list of named calls (`FLATPAK_BUS_RULES` in
   `turnstile.py`), and the bus itself. Nothing else: no portal (so no file chooser, no opening of links, no
@@ -344,6 +354,11 @@ manager's private socket folder hidden. `flatpak run` then finds no systemd to a
 
 ## Limits
 
+- An agent with a home folder of its own (another user, a container, a changed `HOME`) has a state folder of its own and
+  so a queue of its own: two GPU jobs can then run at once. The last line of `status` shows which folder it read; give
+  every agent the same `TURNSTILE_STATE`.
+- Turnstile asks systemd for the caps and refuses when systemd refuses. It does not read back whether the kernel keeps
+  them; `selftest` does, for the memory and the processor.
 - Advisory: the GPU lock and the slots bind only processes started through Turnstile. `status` shows other GPU users,
   and their memory counts against free memory, but they are not scheduled.
 - The memory check looks at what is free now. Running jobs that have not yet filled their caps are not counted, so the
@@ -407,14 +422,14 @@ preferred to a scheduler.
 python3 -m unittest discover -s tests
 ```
 
-`tests/test_turnstile.py` (Linux): 173 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
+`tests/test_turnstile.py` (Linux): 176 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
 `systemd-run` for the exec step in a memory group (the `FirstReadExecStep` class), and temporary state. The `--flatpak`
 guard is tested against fakes (`FlatpakGuard`) and, where it works, for real with ordinary commands
 (`FlatpakGuardLive`), among them that the GPU and a worker slot stay taken while a process of the job outlives Turnstile
 and the guard; no test starts a Flatpak program or uses a keyring. The memory-group tests need `systemd-run --user
---scope` and are skipped where it does not work. One test deliberately triggers the out-of-memory killer on a capped job
-and runs only when `TURNSTILE_LIVE_OOM_TEST=1` is set. The desktop may show a notice that a program was closed because
-memory ran out, as it may for the first check of the self-test, which always runs there.
+--scope` and are skipped where it does not work. One of them lets the kernel stop a job at its cap in the self-test's
+quiet way. Another does so as a real job meets it, and runs only when `TURNSTILE_LIVE_OOM_TEST=1` is set: the desktop
+may then show a notice that a program was closed because memory ran out.
 
 `tests/test_platforms.py` (every system): the Windows layer against a fake `kernel32`, the macOS readers against a fake
 `libSystem`, the macOS layer for real (on Linux with `/proc` readers), a test for each fault the earlier reads found,
@@ -428,6 +443,10 @@ python3 turnstile.py selftest --report selftest.json
 
 ## Changes in the version of 23 December 2026
 
+- **One queue from every folder.** With `TURNSTILE_STATE` written as `~/folder` in quotes, as a relative path or left
+  empty, each working folder had a queue of its own, and two GPU jobs ran at once. `~` now means the home folder, an
+  empty value counts as none, and a path that depends on the working folder is refused, for `status`, `hold` and
+  `release` too.
 - **On Linux with systemd 258 or newer** (`systemd-run --version`), jobs with `${NAME}` in their words may have run with
   empty values, and still reported success: `systemd-run` replaced `${NAME}`, `$NAME` as a whole word, and `$$`. Every
   word now reaches the job as written.
@@ -435,8 +454,12 @@ python3 turnstile.py selftest --report selftest.json
   than the machine's memory, are refused at once, with the way out. They used to wait without end, and such a GPU job
   kept every GPU job behind it waiting.
 - Settings, a registry or a state folder that cannot be used are refused with one line and 2, not a traceback and 1.
-  The line names a setting of the wrong kind, such as a number in quotes. A settings file saved with a byte order mark
-  works.
+  The line names a setting of the wrong kind, such as a number in quotes, or `"false"` in quotes for `memory_groups`,
+  which counted as true. A settings file saved with a byte order mark works.
+- `status` says when memory groups are off, so that jobs have no caps, and names settings that have no effect and its
+state
+  folder. `selftest` refuses settings that a job would be refused for.
+- The self-test's memory check no longer leaves a failed memory group behind, which a desktop such as KDE's reports.
 - The check of the memory groups before a job waits asks for all four settings a job gets, and its refusal says what to
   do.
 - One Ctrl+C reaches the job once, not twice, so a job that saves on Ctrl+C can finish saving. What a job starts in a
@@ -445,7 +468,8 @@ python3 turnstile.py selftest --report selftest.json
   whole job.
 - On Windows (not yet tried there) a `.cmd` or `.bat` file given by its bare name is refused before the wait, with the
   way that works, and Turnstile handles a Ctrl+C while a job runs.
-- `status` no longer lists the running job's own GPU programs as outside Turnstile.
+- `status` no longer lists the running job's own GPU programs as outside Turnstile (on Windows it still does, and says
+so).
 - Agents in different time zones, or the hour when summer time ends, no longer turn the queue round. Change the file
   while no job waits: tickets of the version before carry local times.
 - The README starts with the first run and what to tell your agents. Older reads and runs are in `REVIEW_HISTORY.md`.
@@ -470,12 +494,13 @@ can make another job's read of it fail for a moment, and the order of the queue 
 
 ## Review status
 
-**What the version of 23 December 2026 changes has had no independent read.**
+Before release, Gemini 4 Neon, a model of Google, read the changes in this version without running them, and then the
+mends that followed from its reading. `OPEN_FINDINGS.md` has what is left.
 
-The newest read is of the version of 22 December 2026: that day an OpenAI GPT-6.3-Astra model read what that version
-changed, with the maker's own account of the tests. It ran nothing, and it did not have the rest of the program, the
-tests' logs, a keyring, Windows or macOS. It found no way for two jobs to hold the GPU at once, and fifteen things to
-change, eleven of them before release. The weightiest: a check ran whatever program called `true` stood first on the
+The read before that was of the version of 22 December 2026: that day an OpenAI GPT-6.3-Astra model read what that
+version changed, with the maker's own account of the tests. It ran nothing, and it did not have the rest of the program,
+the tests' logs, a keyring, Windows or macOS. It found no way for two jobs to hold the GPU at once, and fifteen things
+to change, eleven of them before release. The weightiest: a check ran whatever program called `true` stood first on the
 `PATH`, before the job's turn and outside its caps; a fault in a waiting record could end the wait, or through a linked
 folder cost a job its ticket; and when the guard's bus ended early, 2 took the place of the job's own status. All
 fifteen have led to a change; what was changed after that read has had none. One is met in part: after a stop signal a
@@ -486,7 +511,7 @@ findings that are still open, and `REVIEW_HISTORY.md` the whole account.
 
 ## AI assistance
 
-Written with AI assistance (Anthropic Claude Opus 5.5 and Claude Opus 5.6 in Claude Code) under the author's direction.
+Written with AI assistance (Anthropic Claude Opus 5.5 and Claude Opus 5.6 in Claude Code).
 
 ## Licence
 

@@ -3506,6 +3506,11 @@ class RefusedAtOnce(unittest.TestCase):
                                               f"import pathlib; pathlib.Path({str(self.ran)!r}).touch()"]
         return subprocess.run([sys.executable, str(TOOL), *args, *job], env=self.env, capture_output=True, text=True, timeout=120)
 
+    def no_real_self_test(self, args):
+        """The environment, for selftest without a PATH: a version that does not refuse it here finds no systemd-run, and so
+        does not fill a job's memory for real."""
+        return {**self.env, "PATH": str(self.tmp)} if args[0] == "selftest" else self.env
+
     def refused(self, args, file):
         r = self.tool(*args)
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -3582,6 +3587,74 @@ class RefusedAtOnce(unittest.TestCase):
                     self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
                     self.assertTrue(r.stderr.startswith(f"turnstile: refused: {place}: "), r.stderr)
 
+    def test_a_state_folder_that_depends_on_the_working_folder_is_refused(self):
+        """Fails on the version of 22 December 2026: each working folder had a queue of its own, so two GPU jobs ran at
+        once, and a hold set in one folder was not seen in another."""
+        for state in ("queue", os.path.join(".", "queue"), os.path.join("~no-such-user-here", "queue"), " "):
+            self.env["TURNSTILE_STATE"] = state
+            for args in (*self.COMMANDS, ["hold"], ["release"], ["selftest"]):
+                with self.subTest(state=state, command=args[0]):
+                    here = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+                    job = ["--max", "1", "--owner", "x", "--", sys.executable, "-c", "pass"] if args[0] in ("cap", "run", "worker") else []
+                    r = subprocess.run([sys.executable, str(TOOL), *args, *job], cwd=here, env=self.no_real_self_test(args),
+                                       capture_output=True, text=True, timeout=120)
+                    self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
+                    self.assertTrue(r.stderr.startswith("turnstile: refused: TURNSTILE_STATE must be a whole path, not "), r.stderr)
+                    self.assertEqual(list(here.iterdir()), [])
+
+    def test_a_hold_set_in_one_folder_is_seen_from_another(self):
+        """Fails on the version of 22 December 2026, for ~ and for an empty value."""
+        for number, state in enumerate((os.path.join("~", "queue"), "")):
+            home, one, two = (self.tmp / f"{name}{number}" for name in ("home", "one", "two"))
+            for folder in (home, one, two):
+                folder.mkdir()
+            env = {**self.env, "TURNSTILE_STATE": state, "HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(home)}
+            with self.subTest(state=state):
+                for args, folder, said in ((["hold", "--note", "a game"], one, "Held."), (["status"], two, "(a game)")):
+                    r = subprocess.run([sys.executable, str(TOOL), *args], cwd=folder, env=env, capture_output=True, text=True,
+                                       timeout=120)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(said, r.stdout)
+                place = home / "queue" if state else home / ("turnstile" if WINDOWS else ".local/state/turnstile")
+                self.assertTrue((place / "hold.json").exists())
+                self.assertIn(f"State folder (each one is a queue of its own): {place}", r.stdout)
+                self.assertEqual([*one.iterdir(), *two.iterdir()], [])
+
+    def test_memory_groups_takes_true_or_false_and_nothing_else(self):
+        """Fails on the version of 22 December 2026: "false" in quotes counted as true, so whoever followed the refusal's
+        advice got the same refusal again."""
+        for value in ("false", "true", 0, 1, None):
+            self.cfg.write_text(json.dumps({**self.SETTINGS, "memory_groups": value}))
+            for args in (*self.COMMANDS, ["selftest"]):
+                with self.subTest(value=value, command=args[0]):
+                    r = self.tool(*args) if args[0] != "selftest" else subprocess.run(
+                        [sys.executable, str(TOOL), "selftest"], env=self.no_real_self_test(args), capture_output=True, text=True,
+                        timeout=120)
+                    self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                    self.assertIn("memory_groups must be true or false, without quotes; it is " + json.dumps(value), r.stderr)
+
+    def test_status_names_what_has_no_effect(self):
+        """Fails on the version of 22 December 2026, whose status said nothing of either."""
+        self.cfg.write_text(json.dumps({**self.SETTINGS, "purpose": "mine", "ram_reserve_gb": 3}))
+        out = self.tool("status").stdout
+        self.assertIn("Settings that Turnstile does not know, so without effect: ram_reserve_gb\n", out)
+        self.assertNotIn(turnstile.NO_CAPS, out)
+        self.cfg.write_text(json.dumps({**self.SETTINGS, "memory_groups": False}))
+        out = self.tool("status").stdout
+        self.assertIn(turnstile.NO_CAPS, out)
+        self.assertNotIn("does not know", out)
+        shipped = json.loads((HERE.parent / "turnstile.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(shipped), turnstile.SETTINGS)
+
+    def test_only_the_self_test_s_own_settings_may_ask_for_its_quiet_memory_check(self):
+        quiet = {**self.SETTINGS, turnstile.QUIET_CHECK: True}
+        self.cfg.write_text(json.dumps(quiet))
+        self.assertIn(f"{turnstile.QUIET_CHECK} is for the self-test's own settings", self.refused(["cap"], self.cfg))
+        with mock.patch.object(turnstile, "LAYER", "linux"), mock.patch.object(turnstile, "cpu_quota", return_value="100%"):
+            for cfg, policy in (({}, "kill"), (self.SETTINGS, "kill"), ({turnstile.QUIET_CHECK: "yes"}, "kill"), (quiet, "continue")):
+                command, _unit = turnstile.grouped(cfg, "unit", 1, ["true"])
+                self.assertEqual([word for word in command if word.startswith("OOMPolicy=")], [f"OOMPolicy={policy}"])
+
     def test_the_refusal_names_systemd_only_where_jobs_run_under_it(self):
         with mock.patch.object(turnstile, "groups_problem", return_value="synthetic"):
             for layer, cfg, named in (("windows", {}, False), ("session", {}, False), ("linux", {}, True),
@@ -3591,6 +3664,23 @@ class RefusedAtOnce(unittest.TestCase):
                     self.assertTrue(turnstile.refuse_without_group(cfg))
                     self.assertIn("Do not start the job without Turnstile.", err.getvalue())
                     self.assertEqual("systemd" in err.getvalue(), named)
+
+
+class WaitForTheStep(unittest.TestCase):
+    def test_only_windows_waits_in_steps(self):
+        """Elsewhere it would only wake Python twenty times a second for as long as a job runs."""
+        for layer, steps in (("windows", True), ("session", False)):
+            limits = []
+
+            def wait(timeout=None):
+                limits.append(timeout)
+                if timeout is not None and len(limits) < 3:
+                    raise subprocess.TimeoutExpired("job", timeout)
+                return 7
+
+            with self.subTest(layer=layer), mock.patch.object(turnstile, "LAYER", layer):
+                self.assertEqual(turnstile.wait_in_steps(mock.Mock(wait=wait)), 7)
+                self.assertEqual(limits, [0.5, 0.5, 0.5] if steps else [None])
 
 
 class HelpText(unittest.TestCase):

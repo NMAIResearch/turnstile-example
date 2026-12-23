@@ -72,9 +72,9 @@ already running, and limits neither files, devices nor the network. Turnstile ca
 Where a check finds that it cannot work (another system, memory groups off, a tool or the standard session bus missing)
 the job is refused before it waits; a fault that shows only when the guard starts refuses the job then, with 2 as well.
 
-State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\\turnstile on Windows; TURNSTILE_STATE overrides). Settings: turnstile.json
-beside this script (TURNSTILE_CONFIG overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY
-overrides). The GPU lock is advisory (an flock; on Windows a file opened with no sharing): it binds only processes
+State: ~/.local/state/turnstile/ (%LOCALAPPDATA%\\turnstile on Windows; TURNSTILE_STATE overrides, with a whole path or one
+from ~, as each state folder is a queue of its own). Settings: turnstile.json beside this script (TURNSTILE_CONFIG
+overrides). Projects for the research class: registry.json beside this script (TURNSTILE_REGISTRY overrides). The GPU lock is advisory (an flock; on Windows a file opened with no sharing): it binds only processes
 that use Turnstile.
 Records are replaced whole (a temporary file renamed into place), so a reader never sees part of one. `status` only
 reads: it changes and removes nothing, so it can never take a grant from a job; the record of a job that has ended stays
@@ -120,9 +120,16 @@ if SYSTEM != "windows":
 HERE = Path(__file__).resolve().parent
 DEFAULT_STATE = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "turnstile" if SYSTEM == "windows"
                  else Path.home() / ".local/state/turnstile")
-STATE = Path(os.environ.get("TURNSTILE_STATE", DEFAULT_STATE))
-CONFIG = Path(os.environ.get("TURNSTILE_CONFIG", HERE / "turnstile.json"))
-REGISTRY = Path(os.environ.get("TURNSTILE_REGISTRY", HERE / "registry.json"))
+
+
+def named(variable: str, default: Path) -> Path:
+    """The file or folder an environment variable names: ~ is the home folder, and an empty value is no value."""
+    return Path(os.path.expanduser(os.environ.get(variable) or default))
+
+
+STATE = named("TURNSTILE_STATE", DEFAULT_STATE)  # main refuses a path that depends on the working folder
+CONFIG = named("TURNSTILE_CONFIG", HERE / "turnstile.json")
+REGISTRY = named("TURNSTILE_REGISTRY", HERE / "registry.json")
 SMI = os.environ.get("TURNSTILE_SMI", "nvidia-smi")
 UNITCTL = os.environ.get("TURNSTILE_UNITCTL", {"windows": "powershell", "macos": "launchctl"}.get(SYSTEM, "systemctl"))
 MEMINFO = Path(os.environ.get("TURNSTILE_MEMINFO", "/proc/meminfo"))
@@ -168,6 +175,13 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
 
 
+NUMBERS = ("normal_slots", "short_slots", "short_max_minutes", "stop_grace_seconds", "poll_seconds", "memory_margin_mib",
+           "job_ram_gib", "worker_ram_gib", "ram_cap_max_gib", "ram_reserve_gib", "swap_cap_gib")
+SETTINGS = {*NUMBERS, "purpose", "memory_groups", "windows"}
+SELFTEST_FOLDER = "turnstile-selftest-"
+NO_CAPS = "memory_groups is off in the settings, so jobs have no RAM cap and no processor limit"
+
+
 @functools.cache
 def json_file(path: Path) -> dict:
     """The settings or the registry, read once, so a later edit reaches later jobs only; a byte order mark, which some
@@ -181,11 +195,14 @@ def json_file(path: Path) -> dict:
 def config() -> dict:
     """The settings. ValueError names one whose value is of the wrong kind, such as a number in quotes."""
     cfg = json_file(CONFIG)
-    for key in ("normal_slots", "short_slots", "short_max_minutes", "stop_grace_seconds", "poll_seconds", "memory_margin_mib",
-                "job_ram_gib", "worker_ram_gib", "ram_cap_max_gib", "ram_reserve_gib", "swap_cap_gib"):
+    for key in NUMBERS:
         whole = key.endswith("_slots")
         if key in cfg and not is_number(cfg[key], whole=whole):
             raise ValueError(f"{key} must be a {'whole ' if whole else ''}number, 0 or more, without quotes; it is {json.dumps(cfg[key])}")
+    if QUIET_CHECK in cfg and not CONFIG.parent.name.startswith(SELFTEST_FOLDER):
+        raise ValueError(f"{QUIET_CHECK} is for the self-test's own settings; take it out")
+    if not isinstance(cfg.get("memory_groups", True), bool):  # "false" in quotes would count as true, and 0 as false
+        raise ValueError(f"memory_groups must be true or false, without quotes; it is {json.dumps(cfg['memory_groups'])}")
     if not isinstance(cfg.get("windows", []), list):
         raise ValueError(f"windows must be a list, [] for none; it is {json.dumps(cfg['windows'])}")
     for w in cfg.get("windows", []):
@@ -518,6 +535,9 @@ def machine_threads() -> int | None:
     return threads if threads > 0 else None
 
 
+QUIET_CHECK = "selftest_memory_check"  # stands in the self-test's own settings only; config() refuses it in any other file
+
+
 def cpu_quota() -> str | None:
     """Every memory group's processor limit, half the processor's time, as systemd's CPUQuota, where 100% is one
     thread's worth: half the threads the machine reports (machine_threads), so 1400% for 28. None when the count cannot
@@ -530,7 +550,8 @@ def grouped(cfg: dict, unit: str, ram: float, command: list[str], flatpak: bool 
             keep: tuple[int, ...] = ()) -> tuple[list[str], str | None]:
     """The command wrapped so systemd-run starts it in its own transient scope under the user manager, with hard RAM
     and swap caps and the processor limit (cpu_quota); OOMPolicy=kill stops all of the job's processes together when one
-    of them is killed for memory; a RAM cap below 1 MiB is written as 1 MiB, never 0. Returns the command and the
+    of them is killed for memory (only the self-test's memory check, one process, takes "continue": systemd then does not
+    close the scope as failed for memory, which a desktop would report); a RAM cap below 1 MiB is written as 1 MiB, never 0. Returns the command and the
     scope's unit name: None when memory groups are switched off
     in the settings, so the command runs as it is, with no limit, and on Windows and macOS, where the internal step
     keeps the caps (run_supervised). Raises RuntimeError when the thread count cannot be read, so no job starts in a
@@ -546,7 +567,8 @@ def grouped(cfg: dict, unit: str, ram: float, command: list[str], flatpak: bool 
         command = [sys.executable, "-B", "-I", str(Path(__file__).resolve()), "_flatpak-job", "--unit", unit, *descriptors,
                    "--", *command]
     return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", f"MemoryMax={max(1, int(ram * 1024))}M",
-            "-p", f"MemorySwapMax={int(cfg.get('swap_cap_gib', 4) * 1024)}M", "-p", "OOMPolicy=kill", "-p", f"CPUQuota={quota}",
+            "-p", f"MemorySwapMax={int(cfg.get('swap_cap_gib', 4) * 1024)}M", "-p", f"OOMPolicy={'continue' if cfg.get(QUIET_CHECK) is True else 'kill'}",
+            "-p", f"CPUQuota={quota}",
             "--", *command], unit
 
 
@@ -1626,7 +1648,8 @@ def cmd_status(_a) -> int:
               + (", ".join(f"{p['name']} " + ("(memory not given)" if p["mib"] is None else f"{p['mib']} MiB") for p in outside)
                  or "none"))
     avail = available_gib()
-    print("RAM: " + (f"{avail:.1f} GiB available, {cfg.get('ram_reserve_gib', 12):g} GiB kept in reserve" if avail is not None else "cannot be read"))
+    print("RAM: " + (f"{avail:.1f} GiB available, {cfg.get('ram_reserve_gib', 12):g} GiB kept in reserve" if avail is not None else "cannot be read")
+          + ("" if cfg.get("memory_groups", True) else f"; {NO_CAPS}"))
     capped, broken = [], []
     for p in (sorted((STATE / "capped").glob("*.json")) if (STATE / "capped").exists() else []):
         state, r = record_state(p)
@@ -1649,6 +1672,9 @@ def cmd_status(_a) -> int:
     if unread_steps := [p for p in steps if record_state(p)[0] == "unreadable"]:
         print(f"Step records that cannot be read: {len(unread_steps)}" + "".join(
             f"\n  {p.name}: {p}; the recovery cannot use it, so remove it once its job has ended" for p in unread_steps))
+    if unknown := sorted(set(cfg) - SETTINGS):
+        print(f"Settings that Turnstile does not know, so without effect: {', '.join(unknown)}")
+    print(f"State folder (each one is a queue of its own): {STATE}")
     return 0
 
 
@@ -2019,7 +2045,10 @@ def wait_for_job(record: dict, held: dict) -> None:
 
 
 def wait_in_steps(child: subprocess.Popen) -> int:
-    """child.wait(), half a second at a time: on Windows Python handles a signal, such as a Ctrl+C, only between waits."""
+    """child.wait(), on Windows half a second at a time: there Python handles a signal, such as a Ctrl+C, only between
+    waits. Elsewhere a wait with a time limit would only wake Python twenty times a second."""
+    if LAYER != "windows":
+        return child.wait()
     while True:
         with contextlib.suppress(subprocess.TimeoutExpired):
             return child.wait(timeout=0.5)
@@ -2881,7 +2910,7 @@ def cmd_selftest(a) -> int:
     stopped with 137; busy threads get about half the machine; a job outlives its killed launcher and keeps its slot;
     a short run that ignores the polite stop is ended after the grace; status reads the machine. Prints a report
     (JSON), saved with --report; exit 0 when every check passes. For a real Windows or macOS machine, or a runner."""
-    root = Path(tempfile.mkdtemp(prefix="turnstile-selftest-"))
+    root = Path(tempfile.mkdtemp(prefix=SELFTEST_FOLDER))
     base = {"normal_slots": 1, "short_slots": 1, "short_max_minutes": 15, "poll_seconds": 0.2, "memory_margin_mib": 0,
             "memory_groups": True, "job_ram_gib": 0.5, "worker_ram_gib": 0.5, "ram_cap_max_gib": 44,
             "ram_reserve_gib": 0, "swap_cap_gib": 0.25, "stop_grace_seconds": 2, "windows": []}
@@ -2895,6 +2924,8 @@ def cmd_selftest(a) -> int:
     me, py, threads = [sys.executable, str(Path(__file__).resolve())], sys.executable, machine_threads() or 1
     report = {"system": SYSTEM, "layer": LAYER, "platform": sys.platform, "python": sys.version.split()[0],
               "threads": machine_threads(), "available_gib": available_gib(), "checks": []}
+    if not config().get("memory_groups", True):
+        report["note"] = f"{NO_CAPS}; this test switched the caps on for its own jobs only"
 
     def check(name: str, ok: bool, **facts) -> None:
         report["checks"].append({"check": name, "pass": bool(ok), **facts})
@@ -2910,7 +2941,7 @@ def cmd_selftest(a) -> int:
     grow = ("import time\nheld = []\nfor _ in range(48):\n    held.append(bytearray(16 << 20))\n    time.sleep(0.02)\n"
             "time.sleep(20)\n")
     code, _out, err, seconds = run(["cap", "--ram", "0.25", "--max", "2", "--owner", "selftest", "--", py, "-c", grow],
-                                   env("memory"))
+                                   env("memory", **{QUIET_CHECK: True}))
     check("a job past its 0.25 GiB memory cap is stopped with 137", code == 137, exit=code, seconds=seconds, stderr=err)
 
     spin = "import time\nend = time.time() + 4\nwhile time.time() < end:\n    pass\nprint(time.process_time())\n"
@@ -3022,7 +3053,10 @@ def main(argv=None) -> int:
             print(f"turnstile: refused: {name} is a {kind} file, which Windows does not start by that name; start it with: "
                   f"-- cmd /c {name} ...", file=sys.stderr)
             return 2
-    if a.cmd in ("status", "run", "cap", "worker"):
+    if a.cmd in ("status", "hold", "release", "run", "cap", "worker", "selftest") and not STATE.is_absolute():
+        say(f"refused: TURNSTILE_STATE must be a whole path, not {str(STATE)!r}, or each working folder gets a queue of its own")
+        return 2
+    if a.cmd in ("status", "run", "cap", "worker", "selftest"):
         file = CONFIG
         try:
             config()
