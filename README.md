@@ -7,6 +7,8 @@ runs one GPU job at a time without reading the GPU's memory. The rest works with
 how far each system is tested. It is shared as a worked example of one workstation's rules, not as a general scheduler:
 read it, then adapt the rules or use one of the tools under "Alternatives".
 
+[A day with many AI agents](https://nmairesearch.com/many-agents/) shows one real day on that workstation.
+
 ## First run
 
 1. Download `turnstile.py`, `turnstile.json` and `registry.json` into one folder, or clone this repository. Nothing is
