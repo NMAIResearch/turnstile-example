@@ -3519,13 +3519,29 @@ class RefusedAtOnce(unittest.TestCase):
         window = {"name": "night", "start": "05:55", "end": "06:45"}
         for name, text in (("a missing file", None), ("a comma too many", '{"windows": [],}'), ("a list", "[]"),
                            ("a time of three digits", json.dumps({"windows": [{**window, "start": "5:55"}]})),
-                           ("a window with no end", json.dumps({"windows": [{"name": "night", "start": "05:55"}]}))):
+                           ("a window with no end", json.dumps({"windows": [{"name": "night", "start": "05:55"}]})),
+                           ("a number in quotes", json.dumps({**self.SETTINGS, "ram_reserve_gib": "3"})),
+                           ("no list of windows", json.dumps({**self.SETTINGS, "windows": None})),
+                           ("units that are no list", json.dumps({"windows": [{**window, "units": "nightly.service"}]}))):
             self.cfg.unlink(missing_ok=True)
             if text is not None:
                 self.cfg.write_text(text)
             for args in self.COMMANDS:
                 with self.subTest(settings=name, command=args[0]):
                     self.refused(args, self.cfg)
+
+    def test_every_setting_of_the_wrong_kind_is_named(self):
+        shipped = json.loads((HERE.parent / "turnstile.json").read_text(encoding="utf-8"))
+        numbers = [key for key, value in shipped.items() if type(value) in (int, float)]
+        self.assertEqual(len(numbers), 11)
+        self.addCleanup(turnstile.json_file.cache_clear)
+        for key in numbers:
+            for value in (str(shipped[key]), None, -1, True, *([1.5] if key.endswith("_slots") else [])):
+                turnstile.json_file.cache_clear()
+                self.cfg.write_text(json.dumps({**shipped, key: value}))
+                with self.subTest(setting=key, value=value), mock.patch.object(turnstile, "CONFIG", self.cfg), \
+                        self.assertRaisesRegex(ValueError, f"^{key} must be a "):
+                    turnstile.config()
 
     def test_a_byte_order_mark_is_passed_over(self):
         self.cfg.write_text(json.dumps(self.SETTINGS), encoding="utf-8-sig")
@@ -3538,7 +3554,7 @@ class RefusedAtOnce(unittest.TestCase):
         self.assertIn("p is not in the project registry", r.stderr)
 
     def test_a_registry_that_cannot_be_read(self):
-        for text in (None, '{"projects": [],}'):
+        for text in (None, '{"projects": [],}', '{"projects": ["p"]}', '{"projects": null}'):
             if text is not None:
                 self.registry.write_text(text)
             with self.subTest(registry=text):
@@ -3560,6 +3576,11 @@ class RefusedAtOnce(unittest.TestCase):
             for args in (["cap"], ["worker", "--kind", "normal"]):
                 with self.subTest(place=place.name, command=args[0]):
                     self.assertIn("run Turnstile outside the sandbox", self.refused(args, place))
+            for command in ("hold", "release"):
+                with self.subTest(place=place.name, command=command):
+                    r = subprocess.run([sys.executable, str(TOOL), command], env=self.env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
+                    self.assertTrue(r.stderr.startswith(f"turnstile: refused: {place}: "), r.stderr)
 
     def test_the_refusal_names_systemd_only_where_jobs_run_under_it(self):
         with mock.patch.object(turnstile, "groups_problem", return_value="synthetic"):

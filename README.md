@@ -54,6 +54,7 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
    python3 /full/path/turnstile.py cap --ram GIB --max MINUTES --owner YOUR-NAME -- COMMAND
    MIB is the GPU memory the job needs. Add --ram GIB before the -- when the job needs more RAM than the settings' cap
    (8 GiB as shipped): a job that goes past its cap is stopped.
+   If the command needs &&, |, >, a variable or a wildcard, write it into a script and start the script as COMMAND.
    If your shell tool has a time limit, start it in the background: at the limit a waiting job can lose its place and a
    running job can be stopped.
    A line with "waiting:" is normal, so do not start the job a second time.
@@ -69,9 +70,19 @@ read it, then adapt the rules or use one of the tools under "Alternatives".
 
    Codex then asks you before each start. With `allow` in place of `prompt` it would not ask, and the agent could run
    any command outside the sandbox, as Turnstile starts whatever follows the `--`. The rule was checked with `codex
-   execpolicy check` (Codex 0.179.0), not in a real Codex session, and OpenAI calls these rules experimental.
+   execpolicy check` (Codex 0.179.0), not in a real Codex session, and OpenAI calls these rules experimental. By its
+   page on them, a line with a redirect, a variable or a wildcard in it is compared with the rule as a whole and so
+   probably does not match: one more reason for the script the block asks for.
 
-   **Claude Code** needs nothing, unless its sandbox is on (`/sandbox`): then Turnstile has to run outside that too.
+   **Claude Code** needs nothing, unless its sandbox is on (`/sandbox`): then Turnstile has to run outside that too. Put
+   this, with the same path, into `~/.claude/settings.json`:
+
+   ```json
+   {"sandbox": {"excludedCommands": ["python3 /full/path/turnstile.py *"]}}
+   ```
+
+   Here too the agent can then run any command outside the sandbox through Turnstile, and whether you are asked first is
+   up to your permission settings. This is from Claude Code's documentation and was not tried in a session.
 
 ## Use
 
@@ -112,14 +123,16 @@ job handles it (see "Flatpak programs").
 - Or Windows 8 or newer (for the processor limit), or macOS. With `memory_groups` set to `false` there, jobs have no
   caps, but Turnstile still waits for every process of the job.
 - Python 3, tried under 3.11 to 3.15; standard library only.
-- An NVIDIA GPU and `nvidia-smi` for GPU jobs on Linux and Windows; Turnstile reads the first GPU only. `notify-send`
-  (Linux) is used for overrun notices when present.
+- An NVIDIA GPU and `nvidia-smi` for GPU jobs on Linux and Windows; Turnstile reads the first GPU only. `nvidia-smi`
+  must report the card's memory. By NVIDIA's documentation it does not on a DGX Spark, whose GPU shares the main memory:
+  there a GPU job waits without end, so use `cap`, which does not queue for the GPU.
+- `notify-send` (Linux) is used for overrun notices when present.
 - For `--flatpak` only: `bwrap` (bubblewrap) and `xdg-dbus-proxy` on the `PATH`. Flatpak uses both itself, but a system
   can keep its copies in Flatpak's own folder; then install the two packages.
 
 On Linux with systemd 262, on 23 December 2026, under each of Python 3.15.3, 3.14.8, 3.13.14, 3.12.13 and 3.11.15: of
-the 171 tests of `tests/test_turnstile.py` 170 ran and passed and one was skipped, the opt-in out-of-memory test; of the
-211 of `tests/test_platforms.py` 205 ran and passed and six were skipped, which need Windows or macOS. The self-test
+the 173 tests of `tests/test_turnstile.py` 172 ran and passed and one was skipped, the opt-in out-of-memory test; of the
+212 of `tests/test_platforms.py` 206 ran and passed and six were skipped, which need Windows or macOS. The self-test
 passed under Python 3.14.8. Windows and macOS: see below.
 
 ## Settings (`turnstile.json`)
@@ -197,9 +210,9 @@ projects, which the tests expect there: put your own in a copy and point `TURNST
   the job could record, in a file of its own in the state folder (`waiting/`): its owner, cap, times and reason, not its
   command. The file is removed when the job starts or is interrupted. `status` leaves out one whose job has gone or has
   started; the next job that begins to wait removes those whose job has gone. A record that cannot be written leaves the
-  wait as it is and is tried again. A job that could never start here is refused before it is queued: a GPU job where
-  there is no `nvidia-smi` or whose `--mem` and the margin are more than the card has, and a job whose cap and the
-  reserve are more than the machine's whole memory.
+  wait as it is and is tried again. Refused before it is queued, as it could never start: a GPU job where there is no
+  `nvidia-smi` or whose `--mem` and the margin are more than the card has, and a job whose cap and the reserve are more
+  than the machine's whole memory.
 - **Flatpak programs** (`--flatpak`, Linux only). `flatpak run` asks the user's systemd for a memory group of its own
   for the program it starts, so the program leaves the job's group: the job's caps do not hold it, and Turnstile does
   not wait for it. A job that starts a Flatpak program, itself or through a script, is declared with `--flatpak`; the
@@ -263,10 +276,11 @@ What cannot be equal:
   When Turnstile must end a job and holds no handle to its job object, it opens one by the job object's name; should
   that fail too, only the internal step is ended, Turnstile says so, and the job's processes keep the grant through
   the lock they inherited.
-- **Windows:** a command is refused before its wait only when neither `PATH` (with `PATHEXT`) nor Windows' own search
-  for a program (Python's folder, the current folder, the system folders, then `PATH`) finds it; one found but that
-  Windows cannot start is refused by the internal step, with 2. In that search a name whose last character is a period
-  gets no `.exe`, and a folder that cannot be read is passed over.
+- **Windows:** a command is refused before its wait when neither `PATH` (with `PATHEXT`) nor Windows' own search for a
+  program (Python's folder, the current folder, the system folders, then `PATH`) finds it, or when it is a `.cmd` or
+  `.bat` file given by its bare name; any other that is found but that Windows cannot start, such as a `.py` file by its
+  bare name, is refused by the internal step, with 2. In that search a name whose last character is a period gets no
+  `.exe`, and a folder that cannot be read is passed over.
 - **macOS has no hard cap of either kind:** both are enforced from samples, so a job can overshoot between samples, and
   both stop if the internal step is killed. A process the step had stopped is then continued by Turnstile when it sees
   the step gone; if Turnstile was killed too, it stays stopped, holding its grant, until the next Turnstile `run`, `cap`
@@ -393,7 +407,7 @@ preferred to a scheduler.
 python3 -m unittest discover -s tests
 ```
 
-`tests/test_turnstile.py` (Linux): 171 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
+`tests/test_turnstile.py` (Linux): 173 tests, using a fake `nvidia-smi`, a fake `systemctl` for reserved units, a fake
 `systemd-run` for the exec step in a memory group (the `FirstReadExecStep` class), and temporary state. The `--flatpak`
 guard is tested against fakes (`FlatpakGuard`) and, where it works, for real with ordinary commands
 (`FlatpakGuardLive`), among them that the GPU and a worker slot stay taken while a process of the job outlives Turnstile
@@ -417,14 +431,18 @@ python3 turnstile.py selftest --report selftest.json
 - **On Linux with systemd 258 or newer** (`systemd-run --version`), jobs with `${NAME}` in their words may have run with
   empty values, and still reported success: `systemd-run` replaced `${NAME}`, `$NAME` as a whole word, and `$$`. Every
   word now reaches the job as written.
-- A job that could never start is refused at once, with the way out. It used to wait without end, and a GPU job of that
-  kind kept every GPU job behind it waiting.
-- Settings, a registry or a state folder that cannot be used are refused with one line and 2, not a traceback and 1. A
-  settings file saved with a byte order mark works.
+- A GPU job without `nvidia-smi` or with a `--mem` above what the card has, and a job whose cap and the reserve are more
+  than the machine's memory, are refused at once, with the way out. They used to wait without end, and such a GPU job
+  kept every GPU job behind it waiting.
+- Settings, a registry or a state folder that cannot be used are refused with one line and 2, not a traceback and 1.
+  The line names a setting of the wrong kind, such as a number in quotes. A settings file saved with a byte order mark
+  works.
 - The check of the memory groups before a job waits asks for all four settings a job gets, and its refusal says what to
   do.
-- One Ctrl+C reaches the job once, not twice, so a job that saves on Ctrl+C can finish saving. A SIGINT sent by hand to
-  Turnstile alone, while it runs in a terminal's foreground, no longer reaches the job; SIGTERM does.
+- One Ctrl+C reaches the job once, not twice, so a job that saves on Ctrl+C can finish saving. What a job starts in a
+  process group of its own, as `timeout` does, still gets it from Turnstile, and may get it more than once. A SIGINT
+  sent by hand to Turnstile alone, while it runs in a terminal's foreground, now reaches only those; SIGTERM reaches the
+  whole job.
 - On Windows (not yet tried there) a `.cmd` or `.bat` file given by its bare name is refused before the wait, with the
   way that works, and Turnstile handles a Ctrl+C while a job runs.
 - `status` no longer lists the running job's own GPU programs as outside Turnstile.

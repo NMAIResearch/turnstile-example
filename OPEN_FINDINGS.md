@@ -639,7 +639,7 @@ Windows and macOS, not on linux: tried. This version changes no code.
 
 ## Found by the maker
 
-On 23 December 2026, from no read. All three are in the version of 22 December too, and unchanged.
+On 23 December 2026, from no read. All but the last are in the version of 22 December too, and unchanged.
 
 - A word of the job that is not valid UTF-8 (a file name with a stray byte) ends `run`, `cap` and `worker` with a
   traceback and 1, before the job starts, as the job's record cannot be written. Tried on Linux.
@@ -647,3 +647,10 @@ On 23 December 2026, from no read. All three are in the version of 22 December t
   terminal's, against a cap that is not kept then. Tried on Linux.
 - A `--max` longer than the time between two reserved windows never starts. Its waiting line names the window, not that
   it can never fit.
+- A folder inside the state folder that cannot be written, such as `queue/`, while the state folder itself can, still
+  ends `run` with a traceback and 1. Tried on Linux.
+- With `--flatpak` a Ctrl+C also prints a traceback of the guard's supervisor. The job still gets the Ctrl+C, and the
+  status is 130. Tried on Linux.
+- New in the version of 23 December: with memory groups on, each `%` and `$` in a job's words takes three characters on
+  the way to the job. So a single word near the kernel's limit of 128 KiB that holds many of them no longer starts; it
+  is refused with 2, after its wait ("Argument list too long"). Give a long prompt through a file. Tried on Linux.

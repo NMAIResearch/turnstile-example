@@ -35,8 +35,8 @@ standard session bus are there): it is refused before any wait where it cannot w
 calls and nothing else; the payload starts only once the bus is ready and never without it; the proxy ends after every
 process of the job; the lock descriptors reach the job; a job without --flatpak starts as before.
 A job that could never start is refused with 2 before it is queued, while a GPU reading that fails for now still waits;
-every word reaches the job as written, dollar and percent signs included; one Ctrl+C in a terminal reaches the job once;
-the job's own GPU programs are not listed as outside; and two time zones do not turn the queue round.
+every word reaches the job as written, dollar and percent signs included; one Ctrl+C in a terminal reaches the job once,
+and what the terminal does not reach gets it from Turnstile, within the job's own memory group only; the job's own GPU programs are not listed as outside; and two time zones do not turn the queue round.
 Not separately tested: the second admission check made while holding the lock (its race window is too narrow).
 """
 from __future__ import annotations
@@ -94,6 +94,38 @@ class Broken(io.StringIO):
 
     def write(self, _text):
         raise OSError("synthetic: the terminal has gone")
+
+
+def press_ctrl_c(test, env, *args):
+    """Turnstile with these arguments in a terminal of its own, and one Ctrl+C there once the job says ready: what it
+    printed, and its status."""
+    ours, theirs = pty.openpty()
+    p = subprocess.Popen([sys.executable, str(TOOL), *args], env=env, stdin=theirs, stdout=theirs, stderr=theirs,
+                         start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    test.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
+    os.close(theirs)
+    out, pressed = b"", False
+    with contextlib.suppress(OSError):  # the terminal's last program has gone
+        while part := os.read(ours, 4096):
+            out += part
+            if not pressed and b"ready" in out:
+                pressed = True
+                time.sleep(0.3)
+                os.write(ours, b"\x03")
+    os.close(ours)
+    return out.decode(errors="replace"), p.wait(timeout=30)
+
+
+# A job that says whether an interrupt reached it, and the ways in which one leaves the terminal's foreground group.
+WATCHES = ("import signal, time\nseen = []\nsignal.signal(signal.SIGINT, lambda *_: seen.append(1))\nprint('ready', flush=True)\n"
+           "end = time.monotonic() + 8\nwhile not seen and time.monotonic() < end:\n    time.sleep(0.05)\n"
+           "print('stopped' if seen else 'never reached')\n")
+AWAY = {
+    "timeout as the job": ["timeout", "20", sys.executable, "-c", WATCHES],
+    "timeout inside a script": ["sh", "-c", 'timeout 20 "$0" -c "$1"; echo script done', sys.executable, WATCHES],
+    "a session of its own": [sys.executable, "-c", "import subprocess, sys\np = subprocess.Popen([sys.executable, '-c', sys.argv[1]], "
+                             "start_new_session=True)\ntry:\n    p.wait()\nexcept KeyboardInterrupt:\n    pass\n", WATCHES],
+}
 
 
 def catches(pid: int, signum: int) -> bool:
@@ -223,6 +255,23 @@ class PureFunctions(unittest.TestCase):
             with self.subTest(word=word):
                 command = turnstile.with_exec_step(["systemd-run", "--", "job", word], 3)
                 self.assertEqual([w for w in command if "$" in w], [])
+
+    def test_a_ctrl_c_is_passed_on_inside_the_job_s_own_memory_group_only(self):
+        """Until systemd-run has moved the job's process, it is still in the terminal's memory group, with the person's
+        other programs."""
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        with tempfile.TemporaryDirectory() as folder:
+            for name, sent in (("turnstile-cap-1.scope", [mock.call(other.pid, signal.SIGINT)]), ("app-terminal.scope", [])):
+                below = pathlib.Path(folder) / name / "below"
+                below.mkdir(parents=True)
+                (below.parent / "cgroup.procs").write_text(f"{os.getpid()}\n")
+                (below / "cgroup.procs").write_text(f"{other.pid}\n")
+                with self.subTest(group=name), mock.patch.object(turnstile, "cgroup_of", return_value=below.parent), \
+                        mock.patch.object(turnstile.os, "kill") as kill:
+                    turnstile.interrupt_the_rest(os.getpid(), "turnstile-cap-1")
+                    self.assertEqual(kill.call_args_list, sent)
+        turnstile.interrupt_the_rest(2 ** 22 + 1, "turnstile-cap-1")  # a process that has gone: nothing, and no error
 
     def test_a_job_that_just_fits_the_card_and_the_machine_is_not_refused(self):
         with mock.patch.object(turnstile, "gpu_memory", return_value={"total": 16376, "free": 0}), \
@@ -1252,23 +1301,7 @@ class Process(unittest.TestCase):
         self.assertEqual([n for k, n, _t in self.read_events() if k == "start"], ["first", "second"])
 
     def ctrl_c(self, *command):
-        """The job in a terminal of its own, and one Ctrl+C there once it says ready: what it printed, and its status."""
-        ours, theirs = pty.openpty()
-        p = subprocess.Popen([sys.executable, str(TOOL), "cap", "--max", "1", "--owner", "x", "--", *command], env=self.env,
-                             stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True,
-                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
-        self.addCleanup(self.reap, p)
-        os.close(theirs)
-        out, pressed = b"", False
-        with contextlib.suppress(OSError):  # the terminal's last program has gone
-            while part := os.read(ours, 4096):
-                out += part
-                if not pressed and b"ready" in out:
-                    pressed = True
-                    time.sleep(0.3)
-                    os.write(ours, b"\x03")
-        os.close(ours)
-        return out.decode(errors="replace"), p.wait(timeout=30)
+        return press_ctrl_c(self, self.env, "cap", "--max", "1", "--owner", "x", "--", *command)
 
     def test_one_ctrl_c_reaches_the_job_once(self):
         count = ("import signal, time\nseen = []\nsignal.signal(signal.SIGINT, lambda *_: seen.append(1))\nprint('ready', flush=True)\n"
@@ -1282,15 +1315,14 @@ class Process(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("checkpoint saved", out)
 
-    def test_a_ctrl_c_still_reaches_a_job_the_terminal_does_not(self):
-        """timeout moves itself out of the terminal's foreground group, so only Turnstile can pass the Ctrl+C on; timeout
-        then passes on one of its own, so the job may see more than one. A guard: it passes on the version of 22 December
-        2026."""
-        job = ("import signal, time\nseen = []\nsignal.signal(signal.SIGINT, lambda *_: seen.append(1))\nprint('ready', flush=True)\n"
-               "end = time.monotonic() + 15\nwhile not seen and time.monotonic() < end:\n    time.sleep(0.05)\n"
-               "print('stopped' if seen else 'never reached')\n")
-        out, _code = self.ctrl_c("timeout", "20", sys.executable, "-c", job)
-        self.assertIn("stopped", out)
+    def test_a_ctrl_c_still_reaches_what_the_terminal_does_not(self):
+        """timeout moves itself out of the terminal's foreground group, as a session of its own does, so only Turnstile can
+        pass the Ctrl+C on; timeout then passes on one of its own, so the job may see more than one. A guard: it passes on
+        the version of 22 December 2026."""
+        for name, command in AWAY.items():
+            with self.subTest(job=name):
+                out, _code = self.ctrl_c(*command)
+                self.assertIn("stopped", out)
 
 
 @unittest.skipUnless(groups_work(), "systemd-run --user --scope does not work here")
@@ -1738,6 +1770,14 @@ class FlatpakGuardLive(unittest.TestCase):
                 r = self.tool(route, "sh", "-c", "cat /proc/self/cgroup; exit 7")
                 self.assertEqual(r.returncode, 7, r.stderr)
                 self.assertRegex(r.stdout, r"/turnstile-(cap|normal)-[0-9-]+\.scope\n$")
+
+    def test_a_ctrl_c_reaches_what_the_terminal_does_not(self):
+        """A guard: it passes on the version of 22 December 2026."""
+        for name, command in AWAY.items():
+            with self.subTest(job=name):
+                out, _code = press_ctrl_c(self, self.env, "cap", "--flatpak", "--ram", "0.5", "--max", "1", "--owner", "live",
+                                          "--", *command)
+                self.assertIn("stopped", out)
 
     def test_a_command_that_is_found_but_cannot_be_started_is_refused_with_2_as_without_the_guard(self):
         for name, text in (("no-head", "echo ran\n"), ("bad-head", "#!/no/such/interpreter\n")):

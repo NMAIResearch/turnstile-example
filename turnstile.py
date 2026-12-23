@@ -179,13 +179,32 @@ def json_file(path: Path) -> dict:
 
 
 def config() -> dict:
+    """The settings. ValueError names one whose value is of the wrong kind, such as a number in quotes."""
     cfg = json_file(CONFIG)
+    for key in ("normal_slots", "short_slots", "short_max_minutes", "stop_grace_seconds", "poll_seconds", "memory_margin_mib",
+                "job_ram_gib", "worker_ram_gib", "ram_cap_max_gib", "ram_reserve_gib", "swap_cap_gib"):
+        whole = key.endswith("_slots")
+        if key in cfg and not is_number(cfg[key], whole=whole):
+            raise ValueError(f"{key} must be a {'whole ' if whole else ''}number, 0 or more, without quotes; it is {json.dumps(cfg[key])}")
+    if not isinstance(cfg.get("windows", []), list):
+        raise ValueError(f"windows must be a list, [] for none; it is {json.dumps(cfg['windows'])}")
     for w in cfg.get("windows", []):
         try:
             str(w["name"]), dt.time.fromisoformat(w["start"]), dt.time.fromisoformat(w["end"])
         except (KeyError, TypeError, ValueError):
             raise ValueError(f'a window needs a name, and a start and an end such as "05:55": {json.dumps(w)}') from None
+        units = w.get("units", [])
+        if not (isinstance(units, list) and all(isinstance(unit, str) for unit in units)):
+            raise ValueError(f'a window\'s units must be a list of names such as ["nightly-job.service"]: {json.dumps(w)}')
     return cfg
+
+
+def read_registry() -> dict:
+    found = json_file(REGISTRY)
+    projects = found.get("projects", [])
+    if not (isinstance(projects, list) and all(isinstance(entry, dict) for entry in projects)):
+        raise ValueError('projects must be a list of entries such as {"id": "my-project", "lane": "research", "status": "active"}')
+    return found
 
 
 def log(event: str, **fields) -> None:
@@ -1100,6 +1119,23 @@ def terminal_reaches(pid: int) -> bool:
         os.close(tty)
 
 
+def interrupt_the_rest(pid: int, unit: str) -> None:
+    """Pass a Ctrl+C on to the job's processes that the terminal does not reach: those in its memory group but in another
+    process group than the job's own process (pid), such as what timeout runs. Until systemd-run has moved that process
+    into the job's memory group, its group is the terminal's, which holds the person's other programs: then to none."""
+    group = cgroup_of(pid)
+    if group is None or group.name != f"{unit}.scope":
+        return
+    with contextlib.suppress(OSError):
+        reached = os.getpgid(pid)
+        for listed in group.rglob("cgroup.procs"):
+            with contextlib.suppress(OSError):
+                for other in map(int, listed.read_text().split()):
+                    with contextlib.suppress(OSError):
+                        if os.getpgid(other) != reached:
+                            os.kill(other, signal.SIGINT)
+
+
 def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None = None, keep: tuple[int, ...] = (),
               on_start=None, on_overrun=None) -> int:
     """Run the job and return its exit status once all its processes have ended. keep passes lock descriptors to the
@@ -1117,7 +1153,9 @@ def run_child(cmd: list[str], max_minutes: float, record: dict, unit: str | None
     def forward(signum, _frame):
         if child is None:
             pending.append(signum)
-        elif not (signum == signal.SIGINT and terminal_reaches(child.pid)):  # a second one would cut off its clean end
+        elif unit and signum == signal.SIGINT and terminal_reaches(child.pid):  # a second one would cut off its clean end
+            interrupt_the_rest(child.pid, unit)
+        else:
             signal_job(child, unit, signum)
 
     signal.signal(signal.SIGTERM, forward)
@@ -1224,7 +1262,7 @@ def cmd_run(a) -> int:
         print(f"turnstile: refused: {why}", file=sys.stderr)
         return 2
     if a.cls == "research":
-        ok, why = research_ok(a.project, json_file(REGISTRY))
+        ok, why = research_ok(a.project, read_registry())
         if ok and not a.task:
             ok, why = False, "the research class needs --task naming the task this job belongs to"
         if not ok:
@@ -2990,10 +3028,13 @@ def main(argv=None) -> int:
             config()
             if a.cmd == "run" and a.cls == "research":
                 file = REGISTRY
-                json_file(file)
+                read_registry()
         except (OSError, ValueError) as error:
             say(f"refused: {file}: {getattr(error, 'strerror', None) or error}")
             return 2
+    if a.cmd in ("hold", "release") and (why := state_problem()):
+        say(f"refused: {why}")
+        return 2
     return {"status": cmd_status, "hold": cmd_hold, "release": cmd_release, "run": cmd_run, "cap": cmd_cap, "worker": cmd_worker,
             "selftest": cmd_selftest, "_job": cmd_job,
             "_flatpak-job": lambda job: flatpak_job(job.unit, job.command, tuple(job.keep_fd))}[a.cmd](a)
