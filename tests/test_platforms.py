@@ -28,13 +28,16 @@ another class's test parts without its skips. The WaitingRecords class: on every
 status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer. The RefusedAtOnce class: settings, a
 registry or a state folder that cannot be used are refused with one line and 2 before anything is queued. The HelpText
 class: --help names the commands first. The WindowsLauncher and GpuUsersOnWindows classes, with stand-ins: a .cmd file
-given by its bare name is refused, every wait for the step has a time limit, and status names GPU programs whole.
+given by its bare name is refused, every wait for the step has a time limit, and status names GPU programs whole. The
+WindowsAtTheCap class: the internal step ends its job with 137 also when the cap leaves the step itself no memory, the
+fault GitHub's Windows runner of 25 December 2026 found, and Turnstile ends a job whose step has died.
 """
 from __future__ import annotations
 
 import ast
 import contextlib
 import ctypes
+import errno
 import importlib.util
 import io
 import json
@@ -645,9 +648,10 @@ class WindowsLayer(unittest.TestCase):
             turnstile.write_json(path, {"pid": 1})
         self.assertEqual(json.loads(path.read_text()), {"pid": 1})
         with mock.patch.object(turnstile, "SYSTEM", "linux"), \
-                mock.patch.object(turnstile.os, "replace", side_effect=PermissionError("synthetic")):
+                mock.patch.object(turnstile.os, "replace", side_effect=PermissionError("synthetic")) as rename:
             with self.assertRaises(PermissionError):
                 turnstile.write_json(path, {"pid": 2})
+            self.assertEqual(rename.call_count, 1)
 
 
 class FakeLibSystem:
@@ -959,6 +963,45 @@ class WindowsNative(unittest.TestCase):
             finally:
                 p.kill()
                 p.wait()
+
+    def test_a_job_that_holds_on_at_its_memory_cap_is_ended(self):
+        """It survives the memory Windows refuses it and keeps all it has, so the internal step gets hardly any either."""
+        job = ("import time\nheld, size = [], 1 << 20\nwhile size > 512:\n    try:\n        held.append(bytearray(size))\n"
+               "    except MemoryError:\n        size //= 2\ntime.sleep(60)\n")
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = pathlib.Path(folder)
+            (tmp / "turnstile.json").write_text(json.dumps({"ram_reserve_gib": 0, "job_ram_gib": 1, "poll_seconds": 0.1}))
+            env = {**os.environ, "TURNSTILE_STATE": str(tmp / "state"), "TURNSTILE_CONFIG": str(tmp / "turnstile.json")}
+            r = subprocess.run([sys.executable, str(TOOL), "cap", "--ram", "0.25", "--max", "2", "--owner", "x", "--",
+                                sys.executable, "-c", job], env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 137, r.stderr)
+            self.assertRegex(r.stderr, "reached its memory cap|memory cap is not known")
+
+    def test_a_job_whose_step_dies_is_ended_by_turnstile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp, started = pathlib.Path(folder), pathlib.Path(folder) / "started"
+            (tmp / "turnstile.json").write_text(json.dumps({"ram_reserve_gib": 0, "job_ram_gib": 1, "poll_seconds": 0.1}))
+            env = {**os.environ, "TURNSTILE_STATE": str(tmp / "state"), "TURNSTILE_CONFIG": str(tmp / "turnstile.json")}
+            job = f"import os, pathlib, time\npathlib.Path({str(started)!r}).write_text(str(os.getpid()))\ntime.sleep(90)\n"
+            p = subprocess.Popen([sys.executable, str(TOOL), "cap", "--max", "2", "--owner", "x", "--", sys.executable, "-c", job],
+                                 env=env, stderr=subprocess.PIPE, text=True)
+            try:
+                payload = step = None
+                end = time.monotonic() + 60
+                while not (payload and step) and time.monotonic() < end:
+                    time.sleep(0.1)
+                    with contextlib.suppress(OSError, ValueError, KeyError, StopIteration):
+                        step = json.loads(next((tmp / "state" / "capped").glob("*.json")).read_text())["child_pid"]
+                        payload = int(started.read_text())
+                self.assertTrue(payload and step)
+                os.kill(step, signal.SIGTERM)  # on Windows this ends the process at once
+                _out, err = p.communicate(timeout=30)  # long before the job's own 90 s
+                self.assertEqual(p.returncode, 137, err)
+                self.assertIn("so Turnstile ended the job", err)
+                self.assertFalse(turnstile.alive(payload))
+            finally:
+                p.kill()
+                p.communicate()
 
     @unittest.skipIf("PYTHON_CPU_COUNT" in os.environ or "cpu_count" in sys._xoptions, "Python's own count is set")
     def test_the_thread_count_is_windows_own(self):
@@ -3759,6 +3802,360 @@ class WindowsLauncher(unittest.TestCase):
                 for s, h in handlers.items():
                     signal.signal(s, h)
         self.assertEqual([c.kwargs.get("timeout") for c in child.wait.call_args_list], [0.5] * 4)
+
+
+REFUSED_BY_THE_SYSTEM = """
+import pathlib, resource, subprocess, sys
+import test_platforms as tests
+turnstile, kernel, tmp = tests.turnstile, tests.FakeKernel32(), sys.argv[1]
+turnstile._layers["win32"], turnstile.SYSTEM, turnstile.LAYER = turnstile.Win32(kernel), "windows", "windows"
+job = [sys.executable, "-c", "import time; time.sleep(30)"]
+started, start, look, report = [], subprocess.Popen, kernel.GetQueuedCompletionStatus, [turnstile.JOB_OBJECT_MSG_JOB_MEMORY_LIMIT]
+# Made now, so that the stand-in needs no memory of its own once there is none: a place for each piece and each mark.
+eaten, sizes, refused, ended = [None] * 500000, (1 << 20, 1 << 16, 1 << 13, 1 << 11), [False] * 4, [False]
+def tracked(*args, **kwargs):
+    started.append(start(*args))
+    return started[0]
+def full(*args):
+    now = int(pathlib.Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
+    resource.setrlimit(resource.RLIMIT_AS, (now, resource.getrlimit(resource.RLIMIT_AS)[1]))
+    kernel.messages, kernel._record, kernel.GetQueuedCompletionStatus = report, unrecorded, look
+    free = iter(range(len(eaten)))
+    for n in range(4):
+        try:
+            for place in free:
+                eaten[place] = bytearray(sizes[n])
+        except MemoryError:
+            refused[n] = True
+    return look(*args)
+def unrecorded(name, *args):
+    return False
+def end(code):
+    started[0].kill()
+    ended[0] = True
+turnstile.subprocess.Popen, kernel.GetQueuedCompletionStatus = tracked, full
+kernel.active, kernel.on_terminate = lambda: 2, end
+spec = {"name": "j", "result": tmp + "/result.json", "token": "t1", "keep": [], "cpu": True, "ram_bytes": 1 << 28}
+try:
+    code = turnstile.windows_step(spec, job)
+finally:
+    eaten.clear()
+    resource.setrlimit(resource.RLIMIT_AS, (resource.getrlimit(resource.RLIMIT_AS)[1],) * 2)
+    started[0].kill()
+    started[0].wait()
+print(f"refused: {all(refused)}, step: {code}, job ended: {ended[0]}")
+"""
+
+
+class WindowsAtTheCap(unittest.TestCase):
+    """The internal step is a process of the job, so a job at its memory cap can leave it no memory. On GitHub's
+    Windows runner of 25 December 2026 writing the result then raised MemoryError: the step ended with 1, and its call
+    that ends the job never came. Against the fake kernel32, memory is refused where Python asks for a buffer (open) or
+    where a test says; one test, on Linux, has the system itself refuse it. And should the step die all the same,
+    Turnstile ends the job. All fail on that day's first version, but for the four whose docstrings say so; the test of
+    the peak and that of what lies in the result's place error there, as that version has neither at_cap nor
+    ended_in_order. WindowsNative tries both for real."""
+    setUp, step = WindowsLayer.setUp, WindowsLayer.step
+    LIMIT = turnstile.JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
+    CAPPED = {"token": "t1", "exit": 137, "memory_cap_reached": True, "peak_bytes": None}
+    ALWAYS = 10 ** 9
+
+    def refuse(self, where, name: str, times: int, error=MemoryError):
+        """where.name raises error, or gives 0 when error is 0, as Windows says that a call failed; so many times from
+        the payload's start on, and then works again. Returns a list with how many times are left."""
+        left, real = [times], getattr(where, name, open)
+
+        def call(*args, **kwargs):
+            if left[0] and "<payload starts>" in self.k.names():
+                left[0] -= 1
+                if error == 0:
+                    return 0
+                raise error
+            return real(*args, **kwargs)
+
+        patch = mock.patch.object(where, name, call, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return left
+
+    def capped(self, spec=None, there=True):
+        """A job that would sleep on, and Windows' report of its cap. there: whether the result is in place when the
+        job is ended, and the step with it."""
+        self.k.messages, end, seen = [self.LIMIT], self.k.TerminateJobObject, []
+        self.k.TerminateJobObject = lambda *a: seen.append((self.tmp / "result.json").exists()) or end(*a)
+        code, result, started = self.step([sys.executable, "-c", "import time; time.sleep(30)"], spec)
+        self.assertEqual(set(seen), {there})
+        self.assertEqual(code, 137)
+        self.assertEqual(self.k.names().count("TerminateJobObject"), 1)
+        self.assertIn(("TerminateJobObject", (137,)), self.k.calls)
+        self.assertNotEqual(started[0].returncode, 0)  # ended with the job
+        return result
+
+    def test_the_job_is_ended_with_137_and_the_result_is_there_without_new_memory(self):
+        self.refuse(turnstile, "open", self.ALWAYS)
+        self.assertEqual(self.capped(), self.CAPPED)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["result.json"])
+
+    @unittest.skipUnless(LINUX, "RLIMIT_AS, as Linux keeps it")
+    def test_a_step_that_the_system_itself_refuses_memory(self):
+        """In a process of its own: when the cap is reported, its address space is held at what it has (RLIMIT_AS) and
+        what is free in it is used up, down to pieces of 2 KiB."""
+        r = subprocess.run([sys.executable, "-c", REFUSED_BY_THE_SYSTEM, str(self.tmp)], cwd=HERE, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "refused: True, step: 137, job ended: True\n"), r.stderr[-900:])
+        self.assertEqual(json.loads((self.tmp / "result.json").read_text()), self.CAPPED)
+
+    def test_a_rename_refused_for_a_moment_is_tried_again(self):
+        errors = [MemoryError(), OSError(errno.ENOMEM, "synthetic")]
+        for code in (8, 14, 1455):  # as Python gives Windows' own errors: an OSError with that number
+            errors.append(OSError("synthetic"))
+            errors[-1].winerror = code
+        for error in errors:
+            with self.subTest(error=repr(error), code=getattr(error, "winerror", None)):
+                self.setUp()
+                self.refuse(turnstile.os, "replace", 3, error)
+                self.assertEqual(self.capped(), self.CAPPED)
+
+    def test_a_rename_that_fails_for_good_is_not_tried_again(self):
+        """Passes on that version too: it guards what the retry must not do."""
+        left = self.refuse(turnstile.os, "replace", self.ALWAYS, OSError(errno.ENOSPC, "synthetic"))
+        self.assertIsNone(self.capped(there=False))
+        self.assertEqual(left, [self.ALWAYS - 1])
+
+    def test_the_job_is_ended_also_when_the_result_cannot_be_put_in_place(self):
+        self.refuse(turnstile.os, "replace", self.ALWAYS)
+        self.assertIsNone(self.capped(there=False))  # Turnstile then gives the step's 137 and says the cap is not known
+
+    def test_the_end_of_the_job_is_tried_again(self):
+        for error in (0, MemoryError(), OSError("synthetic")):  # 0: what TerminateJobObject itself gives when it fails
+            with self.subTest(error=repr(error), times=3):
+                self.setUp()
+                left = self.refuse(self.k, "TerminateJobObject", 3, error)
+                self.assertEqual((self.capped(), left), (self.CAPPED, [0]))
+            with self.subTest(error=repr(error), times="always"):
+                self.setUp()
+                left = self.refuse(self.k, "TerminateJobObject", self.ALWAYS, error)
+                self.k.messages = [self.LIMIT]
+                code, result, _started = self.step([sys.executable, "-c", "import time; time.sleep(30)"])
+                # The step gives up after twenty tries and goes; Turnstile ends the job (below).
+                self.assertEqual((code, result, left), (137, self.CAPPED, [self.ALWAYS - 20]))
+
+    def test_a_step_that_sees_nothing_of_its_job_ends_it_without_marking_the_cap(self):
+        for call, error in (("GetQueuedCompletionStatus", MemoryError()), ("GetQueuedCompletionStatus", OSError("synthetic"))):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                left = self.refuse(self.k, call, self.ALWAYS, error)
+                code, result, _started = self.step([sys.executable, "-c", "import time; time.sleep(30)"])
+                self.assertEqual((code, result, left), (137, None, [self.ALWAYS - 40]))
+                self.assertIn(("TerminateJobObject", (137,)), self.k.calls)
+
+    def test_failures_with_a_look_between_them_do_not_add_up(self):
+        looks, look = [0], self.k.GetQueuedCompletionStatus
+
+        def often(*args):
+            looks[0] += 1
+            if looks[0] % 30:
+                raise MemoryError
+            if looks[0] == 90:
+                self.k.messages = [self.LIMIT]
+            return look(*args)
+
+        self.k.GetQueuedCompletionStatus = often
+        with mock.patch.object(turnstile.time, "sleep"):
+            code, result, _started = self.step([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.assertEqual((code, result, looks), (137, self.CAPPED, [90]))
+
+    def left_behind(self, readable=True, lingers=0.0):
+        """Turnstile's wait after the step has died: the job object counts two processes until the job is ended, or for
+        a few seconds when nobody ends it, so that a wait without end fails here and does not hang. lingers: for how
+        many seconds it still counts a process that has ended."""
+        count, held = [2], {"job": self.k.CreateJobObjectW(None, "Local\\j")}
+        self.k.active = lambda: count[0]
+        self.k.on_terminate = lambda code: threading.Timer(lingers, lambda: count.__setitem__(0, 0)).start()
+        if not readable:
+            self.k.fail.add("QueryInformationJobObject")
+        late = threading.Timer(4 if readable else 1.6, lambda: (count.__setitem__(0, 0), self.k.fail.clear()))
+        late.start()
+        self.addCleanup(late.cancel)
+        since = time.monotonic()
+        with mock.patch.object(turnstile, "log"), contextlib.redirect_stderr(io.StringIO()) as err:
+            turnstile.wait_for_job({"job": "Local\\j", "id": "j", "owner": "t"}, held)
+        return held, err.getvalue(), time.monotonic() - since
+
+    def test_turnstile_ends_a_job_whose_step_has_died(self):
+        held, said, took = self.left_behind()
+        self.assertTrue(held.get("cut"))
+        self.assertGreater(took, 1)  # a step that ended in order may still count for a moment
+        self.assertEqual([c for c in self.k.calls if c[0] == "TerminateJobObject"], [("TerminateJobObject", (137,))])
+        self.assertIn("has ended but its job still counts a process, so Turnstile ended the job", said)
+        self.assertNotIn("waiting for its other processes", said)
+
+    def test_turnstile_ends_that_job_once_and_waits_while_windows_still_counts_it(self):
+        held, said, took = self.left_behind(lingers=0.8)
+        self.assertEqual(self.k.names().count("TerminateJobObject"), 1)
+        self.assertGreater(took, 1.8)
+        self.assertLess(said.index("Turnstile ended the job"), said.index("waiting for its other processes"))
+
+    def test_turnstile_tries_again_to_end_that_job(self):
+        real, refused = self.k.TerminateJobObject, [2]
+
+        def end(job, code):
+            refused[0] -= 1
+            return real(job, code) if refused[0] < 0 else 0
+
+        self.k.TerminateJobObject = end
+        held, said, _took = self.left_behind()
+        self.assertEqual((held.get("cut"), refused), (True, [-1]))
+        self.assertEqual(said.count("Turnstile ended the job"), 1)
+
+    def test_a_count_that_cannot_be_read_ends_no_job(self):
+        """Passes on that version too: it guards what the net must not do."""
+        held, said, _took = self.left_behind(readable=False)
+        self.assertFalse(held.get("cut"))
+        self.assertNotIn("TerminateJobObject", self.k.names())
+        self.assertIn("cannot be read; keeping its grant", said)
+
+    @contextlib.contextmanager
+    def clock(self):
+        """A clock that moves only by sleep, or as the test moves it."""
+        now = [100.0]
+        with mock.patch.object(turnstile.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(turnstile.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            yield now
+
+    def test_one_pause_of_the_machine_ends_no_job(self):
+        """The job object still counts a process at the first five readings after the step's end, and none at the next.
+        The machine stands still for five seconds before the first reading, or within one of them. That version ends no
+        job either; it fails here since it says at once that it waits for other processes."""
+        for when in range(6):
+            with self.subTest(when=when), self.clock() as now:
+                self.setUp()
+                counts, held = [1, 1, 1, 1, 1, 0], {"job": self.k.CreateJobObjectW(None, "Local\\j")}
+
+                def active():
+                    now[0] += 5 * (when == 6 - len(counts) + 1)
+                    return counts.pop(0)
+
+                def lock(held, real=turnstile.job_lock):
+                    now[0] += 5 * (when == 0)  # the wait has just noted when it began
+                    return real(held)
+
+                self.k.active = active
+                with mock.patch.object(turnstile, "job_lock", lock), mock.patch.object(turnstile, "log"), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    turnstile.wait_for_job({"job": "Local\\j", "id": "j", "owner": "t"}, held)
+                self.assertEqual((counts, now[0] > 105), ([], True))
+                self.assertFalse(held.get("cut"))
+                self.assertNotIn("TerminateJobObject", self.k.names())
+                self.assertEqual(err.getvalue(), "")  # nor is there anything to say yet
+
+    def test_the_result_of_a_job_that_ended_by_itself_stays(self):
+        """The job object goes on counting for three seconds after the step's end. The step's own result says that no
+        other process was left, so Turnstile ends nothing and says no such thing. Passes on that version too: it guards
+        what the net must not do."""
+        ended = {"exit": 0, "memory_cap_reached": False, "peak_bytes": None}
+        for own, code in ((ended, 0), ({**ended, "exit": 7}, 7), ({"refused": "synthetic"}, 2)):
+            with self.subTest(own=own), self.clock() as now:
+                self.setUp()
+                self.k.active = lambda: int(now[0] < 103)
+                got, record, said = self.supervise(lambda path, token: path.write_text(json.dumps({**own, "token": token})), code)
+                self.assertEqual((got, record.get("result_unverified")), (code, None))
+                self.assertNotIn("TerminateJobObject", self.k.names())
+                self.assertNotIn("Turnstile ended the job", said)
+                self.assertGreaterEqual(now[0], 103)  # and the grant was kept until the count was 0
+
+    def test_a_result_that_does_not_say_so_keeps_no_job_running(self):
+        """The result of a job at its cap is there before that job is ended, and a damaged one or one of another job
+        says nothing."""
+        for text, cap in ((json.dumps(self.CAPPED), True), (json.dumps({**self.CAPPED, "exit": 0, "memory_cap_reached": False,
+                                                                       "token": "another"}), None), ("{", None)):
+            with self.subTest(text=text), self.clock() as now:
+                self.setUp()
+                on = [True]
+                self.k.active = lambda: 2 * (on[0] and now[0] < 110)
+                self.k.on_terminate = lambda code: on.__setitem__(0, False)
+                code, record, said = self.supervise(lambda path, token: path.write_text(text.replace('"t1"', json.dumps(token))), 1)
+                self.assertEqual((code, record.get("memory_cap_reached")), (137, cap))
+                self.assertEqual(self.k.names().count("TerminateJobObject"), 1)
+                self.assertIn("Turnstile ended the job", said)
+                self.assertAlmostEqual(now[0], 101.2)  # ended a second after the step, and seen to have ended at the next look
+
+    def test_whatever_lies_in_the_result_s_place_does_not_end_the_wait(self):
+        for error in (MemoryError, RecursionError):
+            with self.subTest(error=error.__name__), mock.patch.object(turnstile, "read_json", side_effect=error):
+                self.assertFalse(turnstile.ended_in_order({"result": (self.tmp / "result.json", "t1")}))
+
+    def test_a_result_that_cannot_be_written_at_all_changes_no_status(self):
+        """Passes on that version too: it guards what that version already did."""
+        nowhere = {"result": str(self.tmp / "no folder" / "result.json")}
+        self.assertIsNone(self.capped(nowhere, there=False))
+        self.setUp()
+        code, result, _started = self.step([sys.executable, "-c", "raise SystemExit(7)"], nowhere)
+        self.assertEqual((code, result), (7, None))
+
+    def test_the_step_keeps_its_watch_when_that_gets_no_memory(self):
+        self.refuse(self.k, "GetQueuedCompletionStatus", 3)
+        self.assertEqual(self.capped(), self.CAPPED)
+
+    def test_memory_that_comes_free_a_moment_after_the_last_process(self):
+        for times, left in ((3, 7), (self.ALWAYS, None)):
+            with self.subTest(times=times):
+                self.setUp()
+                self.refuse(turnstile, "open", times)
+                code, result, _started = self.step([sys.executable, "-c", "raise SystemExit(7)"])
+                self.assertEqual((code, result and result["exit"]), (7, left))
+                self.assertNotIn("TerminateJobObject", self.k.names())
+
+    def supervise(self, write, step_exit: int):
+        """run_supervised with a fake step, which leaves write(path, token) and ends with step_exit."""
+        self.k.jobs["Local\\fixed"] = {"set": {}, "assigned": 1}
+
+        def start(step, keep):
+            spec = json.loads(step[step.index("--spec") + 1])
+            write(pathlib.Path(spec["result"]), spec["token"])
+            child = mock.Mock(pid=424242)
+            child.wait.return_value, child.poll.return_value = step_exit, None
+            return child
+
+        record = {"id": "r", "owner": "t", "ram_gib": 0.25, "unit": "fixed", "max_minutes": 1}
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        stand_ins = {"STATE": self.tmp, "start_step": start, "config": lambda: {}, "proc_start": lambda pid: "s"}
+        try:
+            with mock.patch.multiple(turnstile, **stand_ins), mock.patch.object(signal, "SIGBREAK", signal.SIGTERM, create=True), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = turnstile.run_supervised(["payload"], 1, record)
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
+        self.assertEqual(record["exit"], code)
+        self.assertEqual(list((self.tmp / "jobs").iterdir()), [])
+        return code, record, err.getvalue()
+
+    def test_turnstile_reads_the_peak_after_the_job_s_end_and_leaves_no_file(self):
+        self.k.active = lambda: 0
+        for own, gib in ((1 << 30, 1.0), (None, 0.08)):  # the step's own reading counts where there is one
+
+            def write(path, token):
+                for name in (path, turnstile.at_cap(path)):
+                    name.write_text(json.dumps({**self.CAPPED, "token": token, "peak_bytes": own}))
+
+            with self.subTest(own=own):
+                code, record, said = self.supervise(write, 137)
+                self.assertEqual((code, record["peak_gib"], record["memory_cap_reached"]), (137, gib, True))
+                self.assertIn("reached its memory cap of 0.25 GiB", said)
+                self.assertEqual(self.k.names()[-2:], ["QueryInformationJobObject", "CloseHandle"])  # read, then closed
+                self.assertNotIn("TerminateJobObject", self.k.names())  # a step that ended in order needs no help
+
+    def test_the_status_of_a_job_that_turnstile_ended_is_137_and_not_the_dead_step_s(self):
+        count = [2]
+        self.k.active, self.k.on_terminate = lambda: count[0], lambda code: count.__setitem__(0, 0)
+        late = threading.Timer(4, lambda: count.__setitem__(0, 0))  # so that a wait without end fails and does not hang
+        late.start()
+        self.addCleanup(late.cancel)
+        code, record, said = self.supervise(lambda path, token: None, 1)
+        self.assertEqual((code, record["result_unverified"], record.get("memory_cap_reached")), (137, True, None))
+        self.assertIn("the status is that of a job Turnstile ended (137)", said)
+        self.assertIn("not known", said)
 
 
 class GpuUsersOnWindows(unittest.TestCase):

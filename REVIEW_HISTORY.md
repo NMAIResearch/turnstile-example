@@ -28,6 +28,11 @@ cover the lock, a process's liveness and start time, the free memory and the mem
 native test of the thread count, added since, passed there on 18 November. Neither layer has yet been used day to day on
 a workstation.
 
+The version of 22 December 2026 passed the platform tests and the self-test there on three of four machines: Windows
+under Python 3.12 and 3.14, and macOS under 3.14. The fourth, macOS under 3.12, was never given a machine ("not acquired
+by Runner of type hosted even after multiple attempts"), so nothing ran and nothing failed there. The README has the
+runs since.
+
 ## The classes of `tests/test_platforms.py`, and what `PlatformRunGuards` reads
 
 `tests/test_platforms.py` (every system): the code's portability (the `Static` class: no Linux-only name outside the
@@ -41,7 +46,12 @@ tests of its F03 are in `tests/test_turnstile.py`, its F07 (1) strengthened the 
 its F07 (2), the self-test's processor check, is tested in `ThirdReadSelftest`); a test for the fault the run on
 GitHub's Windows runners of 18 November 2026 found in the tests (the `PlatformRunGuards` class, whose reach is given
 below); on every system, that a waiting job says why in `status` (`WaitingRecords`), and that `--flatpak` is refused
-off the Linux layer (`FlatpakElsewhere`); and, on Windows and macOS themselves, their real readers. On Windows and
+off the Linux layer (`FlatpakElsewhere`); that a Windows job at its memory cap is ended also when its internal step gets
+no memory or has died (`WindowsAtTheCap`: the fake `kernel32`, with a real process as the job in the step's tests and a
+fake step in Turnstile's; `MemoryError` or Windows' own error raised in `open`, `os.replace` and the fake's calls, or 0
+given by the call that ends the job, as Windows gives it; and in one test, on Linux, memory that the system itself
+refuses, by `RLIMIT_AS`; `WindowsNative` tries both cases on Windows itself, which has not happened yet); and, on Windows
+and macOS themselves, their real readers. On Windows and
 macOS run it alone, as the Linux tests
 need Linux:
 

@@ -96,6 +96,7 @@ import argparse
 import contextlib
 import ctypes
 import datetime as dt
+import errno
 import functools
 import hashlib
 import json
@@ -875,6 +876,31 @@ def record_state(p: Path) -> tuple[str, dict | None]:
     return "ok", record
 
 
+FAILED = (OSError, MemoryError)  # named here, since the Windows step may get no memory to make a tuple in (windows_step)
+NO_MEMORY = (8, 14, 1455)  # Windows' own errors for it: not enough memory, out of memory, the commitment limit
+
+
+def short_of_memory(error: BaseException) -> bool:
+    """Whether a call failed for want of memory: Python's MemoryError, or the system's error for it as an OSError."""
+    return (isinstance(error, MemoryError) or getattr(error, "winerror", None) in NO_MEMORY
+            or getattr(error, "errno", None) == errno.ENOMEM)
+
+
+def put_in_place(tmp, p) -> None:
+    """Rename tmp over p. On Windows it is tried again for up to a second, since there a rename can fail for a moment
+    while another process has the file open, and the internal step of a job at its memory cap may get no memory."""
+    left = 20 if SYSTEM == "windows" else 1
+    while left:
+        try:
+            os.replace(tmp, p)
+            return
+        except FAILED as error:
+            left -= 1
+            if not left or not (isinstance(error, PermissionError) or short_of_memory(error)):
+                raise
+            time.sleep(0.05)
+
+
 def write_json(p: Path, record: dict) -> None:
     """Write a record whole: a temporary file beside it, flushed to disk, then renamed over it, so a reader sees the
     earlier record or the new one, never part of one. A failed write leaves the earlier record and no temporary file."""
@@ -884,14 +910,7 @@ def write_json(p: Path, record: dict) -> None:
             f.write(json.dumps(record, ensure_ascii=False))
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(20 if SYSTEM == "windows" else 1):
-            try:
-                os.replace(tmp, p)
-                break
-            except PermissionError:  # on Windows a rename can fail for a moment while another process has the file open
-                if attempt >= 19 or SYSTEM != "windows":
-                    raise
-                time.sleep(0.05)
+        put_in_place(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -1744,6 +1763,7 @@ TICK = 0.1  # macOS: the internal step samples the job every TICK seconds
 BURST_SECONDS = 0.5  # macOS: how far ahead of its processor limit a job may run before it is stopped
 UNREAD_SECONDS = 0.3  # macOS: how long the use of a live process of the job may stay unreadable before the job is stopped
 CPU_RATE = 5000  # Windows: the processor limit, half of all processors' cycles, in cycles per 10,000
+LEFT_BEHIND = 6  # Windows: how many readings in a row, a fifth of a second apart, show a job left without its step
 CREATE_NEW_PROCESS_GROUP, CTRL_BREAK_EVENT, ALL_PROCESSOR_GROUPS = 0x00000200, 1, 0xFFFF
 GENERIC_READ, GENERIC_WRITE, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL = 0x80000000, 0x40000000, 4, 0x80
 SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION = 0x00100000, 0x1000
@@ -2017,7 +2037,13 @@ def wait_for_job(record: dict, held: dict) -> None:
     killed, anything it stopped is continued: at each reading, each member not continued yet, unless job_session cannot
     tell the session from another's; at a reading that cannot be read whole, the members it did read are continued, and
     they stay near (settled) at the next reading. On Windows the end of the wait takes the lock that a stop takes
-    (job_lock)."""
+    (job_lock), and the job's peak use is read into held then. The Windows step stays until it is the job's last
+    process, and then writes the job's result. So when that result is missing (ended_in_order) and the job object still
+    counts a process at LEFT_BEHIND readings in a row, the last of them a second after the step's end, Turnstile takes
+    the step to have died before its job and ends the job through its handle, with 137, since nobody else would end it
+    at its memory cap. It counts readings and not the time, which also passes while the machine stands still. Windows
+    can still count a process that has ended; a job that ended by itself, but whose result could not be written, gets
+    137 too when that lasts so long."""
     since, said, unread = time.monotonic(), False, False
 
     def waiting(readable: bool) -> None:
@@ -2032,7 +2058,7 @@ def wait_for_job(record: dict, held: dict) -> None:
             said = True
 
     if LAYER == "windows":
-        w, lock = win32(), job_lock(held)
+        w, lock, left = win32(), job_lock(held), 0  # left: the readings in a row that count a process left behind
         while True:
             with lock:
                 if not held.get("job") and record.get("job"):
@@ -2045,11 +2071,20 @@ def wait_for_job(record: dict, held: dict) -> None:
                 count = None
             if count == 0:
                 break
-            waiting(count is not None)
+            left = left + 1 if count and job and not held.get("cut") and not ended_in_order(held) else 0
+            if left >= LEFT_BEHIND:
+                with lock:
+                    held["cut"] = w.terminate(job, 137)
+            if left >= LEFT_BEHIND and held["cut"]:
+                say("the internal step has ended but its job still counts a process, so Turnstile ended the job")
+                note("job_ended_without_its_step", id=record.get("id"), owner=record.get("owner"))
+            elif not 0 < left < LEFT_BEHIND:  # in between, the next readings decide what there is to say
+                waiting(count is not None)
             time.sleep(0.2)
         with lock:  # a stop under way finishes first
             held["ended"] = True  # before the handle is closed: from here on no stop uses it (stop_job)
             if held.get("job"):
+                held["peak"] = w.peak(held["job"])
                 w.close(held["job"])
         return
     session = job_session(record)
@@ -2104,6 +2139,17 @@ def step_result(path: Path, token: str) -> dict | None:
     return done
 
 
+def ended_in_order(held: dict) -> bool:
+    """Whether the Windows step's own result (held["result"], its path and this job's token) says that the job ended by
+    itself or never started: the step writes that only as the job's last process. The result of a job at its memory cap
+    does not count, since it is there before that job is ended. Whatever lies there, reading it never ends the wait."""
+    try:
+        done = step_result(*held["result"]) if "result" in held else None
+    except (MemoryError, RecursionError):
+        return False
+    return done is not None and not done.get("memory_cap_reached")
+
+
 def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple[int, ...] = (), on_start=None,
                    on_overrun=None) -> int:
     """run_child() on Windows and macOS: the job runs under the internal step, `turnstile.py _job`, which keeps the
@@ -2127,7 +2173,7 @@ def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple
     if LAYER == "session":  # the step's own record of the job's session, for recover_stopped_jobs
         spec.update(step_record=str(step_record), launcher=os.getpid(), launcher_started=proc_start(os.getpid()))
     step = [sys.executable, str(Path(__file__).resolve()), "_job", "--spec", json.dumps(spec), "--", *cmd]
-    child, pending, held, finished, timer = None, [], {}, threading.Event(), None
+    child, pending, held, finished, timer = None, [], {"result": (result, token)}, threading.Event(), None
 
     def stop(signum):
         if not finished.is_set():  # once every process of the job has ended, a stop has nothing to reach
@@ -2182,12 +2228,16 @@ def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple
             step_record.unlink(missing_ok=True)
     code = 128 - code if code < 0 else code
     done = step_result(result, token)
-    with contextlib.suppress(OSError):
-        result.unlink(missing_ok=True)
+    for left in (result, at_cap(result)):
+        with contextlib.suppress(OSError):
+            left.unlink(missing_ok=True)
     if done is None:
         record["result_unverified"] = True
+        whose = "the step's"
+        if held.get("cut"):  # wait_for_job ended the job
+            code, whose = 137, "that of a job Turnstile ended"
         note("step_result_unverified", id=record.get("id"), owner=record.get("owner"), exit=code)
-        say(f"the internal step left no result of its own for this job; the status is the step's ({code}), and whether "
+        say(f"the internal step left no result of its own for this job; the status is {whose} ({code}), and whether "
             "the job reached its memory cap is not known")
         done = {}
     elif "refused" in done:
@@ -2196,7 +2246,8 @@ def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple
     else:
         code = done["exit"]
     record["exit"] = code
-    record["peak_gib"] = round(done["peak_bytes"] / GIB, 2) if done.get("peak_bytes") else None
+    peak = done.get("peak_bytes") or held.get("peak")  # held: Windows, read once the job has ended (wait_for_job)
+    record["peak_gib"] = round(peak / GIB, 2) if peak else None
     if done.get("memory_cap_reached"):
         record["memory_cap_reached"] = True
         note("memory_cap_reached", **{k: record.get(k) for k in ("id", "owner", "ram_gib", "peak_gib")})
@@ -2377,16 +2428,29 @@ def session_step(spec: dict, command: list[str]) -> int:
     return done["exit"]
 
 
+def at_cap(result: Path) -> Path:
+    """Where the Windows step keeps the result of a job that reaches its memory cap, until it needs it."""
+    return result.with_name(f"{result.stem}.at-cap.json")
+
+
 def windows_step(spec: dict, command: list[str]) -> int:
     """The internal step on Windows. It makes the job object (no breakaway, no kill on close, so the job outlives a
     killed Turnstile), sets its caps (committed memory; processor rate with a hard cap), ties a completion port to it,
     joins it, and only then starts the job, which joins it too; it stays until it is the job's last process. At the
-    memory cap Windows refuses the allocation; when Windows also reports the cap on the port, the step writes the
-    result and ends the whole job, itself included, with 137. Windows does not guarantee that report (Microsoft:
-    delivery to the completion port is not guaranteed); without it the job ends with its own status, whatever it made
-    of the refused allocation, and the result does not mark the cap. A cap that cannot be set, or a command that cannot
-    be started, refuses the job (exit 2); in the second case nothing of the job has run."""
+    memory cap Windows refuses the allocation; when Windows also reports the cap on the port, the step puts the result
+    in place and ends the whole job, itself included, with 137. The step's own memory counts towards the cap, so by then
+    it may get none either. So that result, and what the lines at the cap need, are made before the job starts; at the
+    cap the result is only renamed, the job is ended whether that works or not, and either is tried again when it fails.
+    A step that can see nothing of its job for 40 tries in a row (2 s or more) ends the job too, without marking the
+    cap. Should the step die all the same, Turnstile ends the job (wait_for_job). Windows does not guarantee the report
+    of the cap (Microsoft: delivery to the completion port is not guaranteed); without it the job ends with its own
+    status, whatever it made of the refused allocation, and the result does not mark the cap. A cap that cannot be set,
+    or a command that cannot be started, refuses the job (exit 2); in the second case nothing of the job has run."""
     w, result = win32(), Path(spec["result"])
+    done = {"token": spec.get("token"), "exit": 137, "memory_cap_reached": True, "peak_bytes": None}
+    with contextlib.suppress(OSError):
+        write_json(at_cap(result), done)
+    kept, place, no_handle = os.fspath(at_cap(result)), os.fspath(result), (AttributeError, OSError)
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, lambda *_: None)  # the polite stop is for the job; this step stays to the end
     try:
@@ -2411,26 +2475,53 @@ def windows_step(spec: dict, command: list[str]) -> int:
         with contextlib.suppress(OSError):
             write_json(result, {"token": spec.get("token"), "refused": f"the command cannot be started ({error})"})
         return 2
-    code, capped = None, False
-    while True:
-        if w.message(port, 100) == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT:
-            capped = True
+    code, capped, failed = None, False, 0
+    while failed < 40:
+        try:
+            if w.message(port, 100) == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT:
+                capped = True
+                break
+            if code is None and payload.poll() is not None:
+                try:
+                    payload._handle.Close()  # a handle still open keeps the exited process in the job's count
+                except no_handle:
+                    pass
+                code = payload.returncode
+            if code is not None and w.active(job) <= 1:
+                while not capped and (message := w.message(port, 0)) is not None:  # a report as the last process ended
+                    capped = message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
+                break
+            failed = 0
+        except FAILED:
+            failed += 1
+            time.sleep(0.05)
+    if capped or failed >= 40:
+        if capped:
+            try:
+                put_in_place(kept, place)
+            except FAILED:  # Turnstile then gives this step's 137 and says that the cap is not known
+                pass
+        failed = 0
+        while failed < 20:
+            try:
+                if w.terminate(job, 137):  # every process of the job, this step included
+                    break
+            except FAILED:
+                pass
+            failed += 1  # an error, or Windows' own refusal, which terminate gives as False
+            time.sleep(0.05)
+        return 137  # reached only if Windows did not end this step: Turnstile then ends what is left of the job
+    failed = 0
+    while failed < 20:
+        try:
+            write_json(result, {**done, "exit": code, "memory_cap_reached": False, "peak_bytes": w.peak(job)})
             break
-        if code is None and payload.poll() is not None:
-            code = payload.returncode
-            with contextlib.suppress(AttributeError, OSError):
-                payload._handle.Close()  # a handle still open keeps the exited process in the job's count
-        if code is not None and w.active(job) <= 1:
-            break
-    while not capped and (message := w.message(port, 0)) is not None:  # a report that came as the last process ended
-        capped = message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
-    done = {"token": spec.get("token"), "exit": 137 if capped else code, "memory_cap_reached": capped,
-            "peak_bytes": w.peak(job)}
-    with contextlib.suppress(OSError):
-        write_json(result, done)
-    if capped:
-        w.terminate(job, 137)  # every process of the job, this step included
-    return done["exit"]
+        except FAILED as error:  # what the job's last process held may come free a moment after its end
+            if not short_of_memory(error):
+                break
+            failed += 1
+            time.sleep(0.05)
+    return code
 
 
 def step_problem(spec, command: list[str]) -> str | None:
@@ -2773,6 +2864,8 @@ class Win32:
         else:
             self.error = kernel32.last_error
         self.k = kernel32
+        self.report = DWORD(), ctypes.c_size_t(), ctypes.c_void_p()  # what message() has Windows fill in, made once
+        self.into = tuple(ctypes.byref(x) for x in self.report)
 
     def failed(self, call: str) -> OSError:
         return OSError(f"{call} failed (Windows error {self.error()})")
@@ -2860,10 +2953,9 @@ class Win32:
 
     def message(self, port, milliseconds: int) -> int | None:
         """The next message about the job, or None when none comes within the time."""
-        message, key, overlapped = DWORD(), ctypes.c_size_t(), ctypes.c_void_p()
-        if self.k.GetQueuedCompletionStatus(port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(overlapped),
-                                            milliseconds):
-            return message.value
+        message, key, overlapped = self.into
+        if self.k.GetQueuedCompletionStatus(port, message, key, overlapped, milliseconds):
+            return self.report[0].value
         return None
 
     def active(self, job) -> int:

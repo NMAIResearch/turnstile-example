@@ -238,9 +238,9 @@ takes about 0.2 seconds.
 - For `--flatpak` only: `bwrap` (bubblewrap) and `xdg-dbus-proxy` on the `PATH`. Flatpak uses both itself, but a system
   can keep its copies in Flatpak's own folder; then install the two packages.
 
-On Linux with systemd 262, on 23 December 2026, under each of Python 3.15.3, 3.14.8, 3.13.14, 3.12.13 and 3.11.15: of
+On Linux with systemd 262, on 25 December 2026, under each of Python 3.15.3, 3.14.8, 3.13.14, 3.12.13 and 3.11.15: of
 the 176 tests of `tests/test_turnstile.py` 175 ran and passed and one was skipped, the opt-in out-of-memory test; of the
-220 of `tests/test_platforms.py` 214 ran and passed and six were skipped, which need Windows or macOS. The self-test
+243 of `tests/test_platforms.py` 235 ran and passed and eight were skipped, which need Windows or macOS. The self-test
 passed under Python 3.14.8. Windows and macOS: see below.
 
 ## Settings (`turnstile.json`)
@@ -348,16 +348,19 @@ code on every system.
 | Overrun notice | `notify-send` | a log line | `osascript` |
 | Flatpak programs (`--flatpak`) | kept in the job's scope | refused | refused |
 | State | `~/.local/state/turnstile` | `%LOCALAPPDATA%\turnstile` | `~/.local/state/turnstile` |
-| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last with the version of 22 December 2026 (below) | **tested on GitHub's runners only**, last with the version of 22 December 2026 (below) |
+| **State of testing** | implemented and live-tested | **tested on GitHub's runners only**, last with the first version of 25 December 2026 (below) | **tested on GitHub's runners only**, last with the first version of 25 December 2026 (below) |
 
-"Tested on GitHub's runners only": the version of 22 December 2026, the last before this one, passed the platform tests
-and the self-test there on three of four machines: Windows under Python 3.12 and 3.14, and macOS under 3.14. The fourth,
-macOS under 3.12, was never given a machine ("not acquired by Runner of type hosted even after multiple attempts"), so
-nothing ran and nothing failed there. The workflow starts at every push, so the repository's Actions page has the later
-results. Most of the Windows layer has been tried only on Linux, against stand-ins, and so has what this version adds.
-Not yet tried on Windows: the refusal of a `.cmd` file by its bare name, a Ctrl+C while a job runs, and the names
-`status` gives GPU programs there. Neither layer has yet been used day to day on a workstation. `REVIEW_HISTORY.md` has
-the earlier runs and which test uses which stand-in.
+"Tested on GitHub's runners only": the last version of 23 December 2026 passed the platform tests and the self-test
+there on all six machines, Windows and macOS under Python 3.12, 3.14 and 3.15. The first version of 25 December, with
+the same `turnstile.py`, passed on five of them. On the sixth, Windows under 3.14, the platform tests passed and the
+self-test found a fault: at its memory cap a job can leave Turnstile's internal step no memory either, and the step then
+ended with 1 before it had ended the job. This version mends that. The mend has been tried on Linux only, against a
+stand-in for Windows: most of its tests raise the error where the step asks for memory, and in one Linux itself refuses
+the memory. Two tests that try it on Windows itself have not run yet. The workflow starts at every push, so the
+repository's Actions page has the later results. Most of the Windows layer has been tried only on Linux, against
+stand-ins, and so has what this version adds. Not yet tried on Windows: the refusal of a `.cmd` file by its bare name, a
+Ctrl+C while a job runs, and the names `status` gives GPU programs there. Neither layer has yet been used day to day on
+a workstation. `REVIEW_HISTORY.md` has the earlier runs and which test uses which stand-in.
 
 `turnstile.py selftest` checks a machine's caps for real (a job past its memory cap, every thread busy, a
 launcher killed, a run that ignores the polite stop) and prints a report; `.github/workflows/platforms.yml` runs the
@@ -376,7 +379,13 @@ What cannot be equal:
   file together, so `swap_cap_gib` does nothing there. At the cap an allocation fails, in whichever process asked.
   Turnstile ends the whole job with 137 when Windows reports the cap on the job's completion port, and Windows does not
   guarantee that report (Microsoft's documentation of `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`): without it the job goes
-  on, or ends with its own status (often its own out-of-memory error), and the cap is not marked.
+  on, or ends with its own status (often its own out-of-memory error), and the cap is not marked. The internal step is in
+  the job too, so at the cap it may get no memory: it writes the result for that case before the job starts. When it
+  can see nothing of its job for two seconds or more, it ends the job with 137, and the cap is not marked.
+- **Windows:** if the internal step dies before its job, Turnstile ends the job, with 137. It does so when the step has
+  left no result of a job that ended by itself and Windows still counts a process of the job at six looks in a row, a
+  fifth of a second apart. Windows can still count a process that has ended: a job that did end by itself, but whose
+  result could not be written, gets 137 too if that lasts so long.
 - **Windows:** a process another service starts (COM, WMI's `Win32_Process.Create`, Task Scheduler) is outside the job,
   as D-Bus activation is outside the scope on Linux. In a nested job (a terminal or tool that runs its processes in a
   job of its own), the processor rate is a share of the parent job's and the commit limit is the tighter of the two.
@@ -561,7 +570,12 @@ passed on 25 December 2026 under Python 3.11 to 3.15 on Linux.
 
 - A desktop widget, `widget/turnstile-widget.py`, with its tests. See "Desktop widget".
 - Four newer tools under "Alternatives".
-- `turnstile.py` is unchanged.
+- **On Windows a job at its memory cap could go on without its keeper.** The cap can leave Turnstile's internal step no
+  memory either. The step then failed as it wrote the job's result, before it had ended the job, and Turnstile gave 1 in
+  place of 137. Now that result is written before the job starts, and the step tries for about a second each to put it in
+  place and to end the job, also when Windows refuses either for want of memory. Should the step die, Turnstile itself
+  ends the job; before, it only waited for it. GitHub's Windows runner found the fault; the mend has not run on Windows
+  yet.
 
 ## Changes in the version of 23 December 2026
 
@@ -625,9 +639,15 @@ a login after `-u` and a password after a name such as `DB_PASS`. All of that is
 not been read since. What follows is about `turnstile.py`.
 
 Before release, Gemini 4 Neon, a model of Google, read the changes in this version without running them, and then the
-mends that followed from its reading. Its last points were mended after that and not read again. Its first answer was cut
-off after a summary and one finding, and neither time did it have the whole program or the tests' logs.
-`OPEN_FINDINGS.md` has what is left.
+mends that followed from its reading. Its last points were mended after that and not read again. Its first answer was
+cut off after a summary and one finding, and neither time did it have the whole program or the tests' logs. On 25
+December 2026 the same model read the first form of the mend for Windows (see "Changes"), without running it. It found
+lines at the cap that could still fail for want of memory, errors of Windows' own for that which were not tried again,
+and two sentences here that said too much. All of that was changed, and Turnstile now ends a job whose step has died.
+The model then read that form too, and found two more points: the step did not look at whether Windows had ended the job,
+and Turnstile could take a job that had ended for one still running, after a pause of the machine or while Windows still
+counted an ended process. Both are changed, and these last changes have not been read since. `OPEN_FINDINGS.md` has what
+is left.
 
 The read before that was of the version of 22 December 2026: that day an OpenAI GPT-6.3-Astra model read what that
 version changed, with the maker's own account of the tests. It ran nothing, and it did not have the rest of the program,
