@@ -90,7 +90,7 @@ PLANTED = [
     (["--token", S["word"]], "a program", "a program"),
     ([S["mail"]], "a program", "a program"),
     (["C:\\Users\\alice\\" + S["folder"] + "\\tool.exe", S["word"]], "tool.exe", "a program"),
-    # found by the outside reading of the first version
+    # options of a shell or an interpreter, folders with a space, and names that hold a secret
     (["bash", "-s", S["password"]], "bash", "bash"),
     (["bash", "-s", "-m", S["password"]], "bash", "bash"),
     (["bash", "-s", S["word"] + ".sh"], "bash", "bash"),
@@ -110,7 +110,7 @@ PLANTED = [
     (["python3", "/tmp/" + S["password"] + ".py"], "python3", "python3"),
     (["make", S["client"]], "make", "make"),
     (["yarn", S["client"]], "yarn", "yarn"),
-    # found by the second outside reading
+    # programs that start another, with values of their own
     (["time", "-f", "0 " + S["word"], "python3", "train.py"], "time", "time"),
     (["timeout", "60", "time", "-o", "5 " + S["word"], "python3", "train.py"], "time", "time"),
     (["/data/alice/time " + S["client"] + " project/run.sh"], "run.sh", "a program"),
@@ -127,7 +127,7 @@ TOLD = [f"use {S['openai']} for this", f"the password is {S['word']}", f"Passwor
         f"https://alice:{S['word']}@{S['host']}/x", f"Authorization: Bearer {S['word']}", f"digest {S['hex']}", f"{S['aws']} and {S['github']}", S["jwt"],
         f"Authorization: Basic {S['word']}", f"the secret is {S['word']}", f"the token is {S['word']}", f"DB_PASSWORD={S['word']}", f"clientSecret: {S['word']}",
         f"SIGNING_KEY={S['word']}", f"mysql --password {S['word']}", f"tool --api-key {S['word']}", f"id {S['uuid']}", f"code {S['licence']}", f"with {S['letters']}",
-        # found by the third outside reading
+        # a password after a name that only ends in PASS, and logins as curl takes them
         f"DB_PASS={S['word']}", f"SMTP_PASS: {S['word']}", f"smtp-pass: {S['word']}", f"curl -u alice:{S['word']} https://example.org", f"curl -ualice:{S['word']} x",
         f"curl -su 'alice:{S['word']}' x", f"curl --user alice:{S['word']} x", f"curl --user=alice:{S['word']} x", f"curl --proxy-user alice:{S['word']} x"]
 SMI = """#!/bin/sh

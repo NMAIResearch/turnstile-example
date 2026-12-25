@@ -22,7 +22,7 @@ MemoryGroups class repeats every test with them on): each job runs in its own gr
 a job that outgrows its cap is stopped alone, with exit 137 and a logged reason; the GPU lock stays with a job whose
 Turnstile process was killed; a group whose state cannot be read keeps the grant; the job's peak memory is recorded.
 Temporary paths may contain spaces. A command found on the path that cannot be started is refused with 2 also with
-memory groups on (the first read's F03): the exec step in the job's scope reports the failed exec, and a job whose
+memory groups on: the exec step in the job's scope reports the failed exec, and a job whose
 memory group systemd-run cannot start is refused with 2 too (against a fake systemd-run); through the exec step the
 job keeps its own status, output, signals and locale, and holds no descriptor of Turnstile's.
 Default caps: each shipped default cap, and the fallback for a missing one, is 8 GiB and fits beside the reserve where
@@ -821,8 +821,6 @@ class Process(unittest.TestCase):
             self.assertIn("--ram must be", r.stderr)
 
     def test_F03_a_command_found_that_cannot_be_started_is_refused_with_2(self):
-        """With memory groups off (Process) a guard: the version the first read saw refused it with 2 already. With them
-        on (MemoryGroups) it fails there."""
         broken = self.tmp / "bad interpreter"
         broken.write_text("#!/no/such/interpreter\necho never\n")
         broken.chmod(0o755)
@@ -1225,7 +1223,7 @@ class Process(unittest.TestCase):
                               env={**self.env, **env}, capture_output=True, text=True, timeout=60)
 
     def test_the_job_s_words_arrive_unchanged(self):
-        """With memory groups on it fails on the version of 22 December 2026 under systemd 258 and later."""
+        """With memory groups on: systemd-run from systemd 258 on would replace ${NAME}, $NAME and $$ in them."""
         words = ["${X}", "$X", "$$", "%24", "%", "%25$", "100%", "a$b", "", "two words", "x" * 100000]
         show = "import json, sys; print(json.dumps(sys.argv[1:]))"
         for route in self.ROUTES:
@@ -1316,16 +1314,16 @@ class Process(unittest.TestCase):
         self.assertIn("checkpoint saved", out)
 
     def test_a_ctrl_c_still_reaches_what_the_terminal_does_not(self):
-        """timeout moves itself out of the terminal's foreground group, as a session of its own does, so only Turnstile can
-        pass the Ctrl+C on; timeout then passes on one of its own, so the job may see more than one. A guard: it passes on
-        the version of 22 December 2026."""
+        """timeout moves itself out of the terminal's foreground group, as a session of its own does, so only Turnstile
+        can pass the Ctrl+C on; timeout then passes on one of its own, so the job may see more than one."""
         for name, command in AWAY.items():
             with self.subTest(job=name):
                 out, _code = self.ctrl_c(*command)
                 self.assertIn("stopped", out)
 
     def test_two_gpu_jobs_started_in_two_folders_run_one_after_the_other(self):
-        """Fails on the version of 22 December 2026: with ~ in the setting, or an empty one, both ran at once."""
+        """With ~ in the setting, or an empty one, each folder would have a queue of its own and both would run at
+        once."""
         for number, state in enumerate(("~/queue", "")):
             home, events = self.tmp / f"home{number}", self.tmp / f"events{number}"
             home.mkdir()
@@ -1350,7 +1348,7 @@ class MemoryGroups(Process):
 
     def test_the_self_test_s_memory_check_ends_in_137_and_leaves_no_failed_group(self):
         """The kernel stops the job at its cap as always, but systemd does not close its group with the result oom-kill,
-        which a desktop reports. Fails on the versions before, whose check always did."""
+        which a desktop reports."""
         own = pathlib.Path(tempfile.mkdtemp(prefix=turnstile.SELFTEST_FOLDER))
         self.addCleanup(shutil.rmtree, own, True)
         self.cfg = own / "memory.json"
@@ -1806,7 +1804,6 @@ class FlatpakGuardLive(unittest.TestCase):
                 self.assertRegex(r.stdout, r"/turnstile-(cap|normal)-[0-9-]+\.scope\n$")
 
     def test_a_ctrl_c_reaches_what_the_terminal_does_not(self):
-        """A guard: it passes on the version of 22 December 2026."""
         for name, command in AWAY.items():
             with self.subTest(job=name):
                 out, _code = press_ctrl_c(self, self.env, "cap", "--flatpak", "--ram", "0.5", "--max", "1", "--owner", "live",
@@ -1937,11 +1934,10 @@ class FlatpakGuardLive(unittest.TestCase):
 
 
 class FirstReadExecStep(unittest.TestCase):
-    """F03 of the first read, its code part, with memory groups on, against a fake systemd-run that starts the command
-    as the real one does with --scope (in its own process, with the descriptors it was given) and a fake systemctl that
-    reports the scope ended: a command that cannot be started is refused with 2, as on every other path, and so is a job
-    whose memory group systemd-run cannot start; the job's own status and output come through; the job holds no
-    descriptor of Turnstile's own."""
+    """With memory groups on, against a fake systemd-run that starts the command as the real one does with --scope (in
+    its own process, with the descriptors it was given) and a fake systemctl that reports the scope ended: a command
+    that cannot be started is refused with 2, as on every other path, and so is a job whose memory group systemd-run
+    cannot start; the job's own status and output come through; the job holds no descriptor of Turnstile's own."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -1980,7 +1976,7 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
 
     def test_the_check_before_the_wait_runs_no_program_found_on_the_path(self):
-        """Fails on the versions before 22 December 2026: the check ran whatever stood first on the PATH as "true"."""
+        """A check that starts "true" by its bare name would run whatever stands first on the PATH."""
         marker, strange = self.tmp / "marker", self.tmp / "bin" / "true"
         strange.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(str(marker))}\n")
         strange.chmod(0o755)
@@ -1996,8 +1992,8 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_a_systemd_that_does_not_know_a_setting_is_found_before_the_wait(self):
-        """Fails on the version of 22 December 2026: its check asked for MemoryMax alone, so on a systemd before 253,
-        which knows no OOMPolicy for a scope, the job waited its turn and was then refused."""
+        """A check that asked for MemoryMax alone would pass on a systemd before 253, which knows no OOMPolicy for a
+        scope: the job would wait its turn and only then be refused."""
         fake = self.tmp / "bin" / "systemd-run"
         fake.write_text(fake.read_text().replace("#!/bin/sh\n", '#!/bin/sh\ncase " $* " in *" OOMPolicy=kill "*) '
                                                  'echo "Unknown assignment: OOMPolicy=kill" >&2; exit 1;; esac\n', 1))
@@ -2011,13 +2007,11 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertFalse((self.tmp / "state").exists())
 
     def test_F03_the_job_s_own_status_and_output_come_through(self):
-        """A guard: it passed on the version the first read saw, before the exec step."""
         r = self.cap("sh", "-c", "echo out; echo err >&2; exit 7")
         self.assertEqual((r.returncode, r.stdout), (7, "out\n"), r.stderr)
         self.assertIn("err", r.stderr)
 
     def test_F03_the_job_holds_no_descriptor_of_turnstile_s_own(self):
-        """A guard: it passed on the version the first read saw, whose jobs held none either."""
         out = self.tmp / "descriptors"
         probe = ("import os\nlinks = []\nfor fd in sorted(int(f) for f in os.listdir('/proc/self/fd')):\n    try:\n"
                  "        links.append(f'{fd} ' + os.readlink(f'/proc/self/fd/{fd}'))\n    except OSError:\n        pass\n"
@@ -2028,7 +2022,6 @@ class FirstReadExecStep(unittest.TestCase):
         self.assertEqual([line for line in beyond if "pipe:" in line], [], beyond)  # the exec step's report is closed
 
     def test_F03_the_job_gets_the_signals_and_locale_it_would_get_without_the_exec_step(self):
-        """A guard: it passed on the version the first read saw, which had no exec step."""
         r = self.cap("sh", "-c", 'grep SigIgn /proc/$$/status; echo "${LC_CTYPE-unset}"', drop=("LC_", "LANG"), LANG="C",
                      PYTHONCOERCECLOCALE="0")
         self.assertEqual(r.returncode, 0, r.stderr)

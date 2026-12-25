@@ -13,24 +13,19 @@ stop is CTRL_BREAK to the step's process group and the kill TerminateJobObject w
 its grant while it counts processes or cannot be read; liveness never uses os.kill; Task Scheduler states map to
 running and ended. macOS's readers, against a fake libSystem: the processes of a session, processor time converted from
 Mach absolute time, the physical footprint, start times, the memory available. The macOS layer for real (on Linux with
-/proc readers, TURNSTILE_LAYER=session; on macOS with libproc): a job past its memory cap is stopped with 137; option A
-holds busy processes near their limit; the grant is kept until every process of the job has ended, also after its
-launcher is killed; nothing the step stopped is left stopped. Native classes check the real readers on Windows and
-macOS; the self-test (turnstile.py selftest) checks the caps there for real. The SolRead classes hold a test for each
-of the 13 issues of the November 2026 review (N1 to N13) and for the four of its mutants the tests above let survive
-(M05, M06, M09 and M11); each fails on the version that review read. The FirstRead, SecondRead, ThirdRead, FourthRead,
-FifthRead and SixthRead classes hold the tests for the faults the reads of 16, 17 and 18 November 2026 found, and for
-the gap the sixth read found in a note (each class names its read and faults). Most fail on the version their read saw;
-each one that passed there (it guards what that version already did, or closes a gap in its tests) says so in its
-docstring or in its class's, and so does each one that errors there, with why. The PlatformRunGuards class holds the
-test for the fault that the run on GitHub's Windows runners of 18 November 2026 found in these tests: a class that took
-another class's test parts without its skips. The WaitingRecords class: on every system a waiting job says why in
-status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer. The RefusedAtOnce class: settings, a
-registry or a state folder that cannot be used are refused with one line and 2 before anything is queued. The HelpText
-class: --help names the commands first. The WindowsLauncher and GpuUsersOnWindows classes, with stand-ins: a .cmd file
-given by its bare name is refused, every wait for the step has a time limit, and status names GPU programs whole. The
-WindowsAtTheCap class: the internal step ends its job with 137 also when the cap leaves the step itself no memory, the
-fault GitHub's Windows runner of 25 December 2026 found, and Turnstile ends a job whose step has died.
+/proc readers, TURNSTILE_LAYER=session; on macOS with libproc): a job past its memory cap is stopped with 137; the
+processor limit holds busy processes near their share; the grant is kept until every process of the job has ended, also
+after its launcher is killed; nothing the step stopped is left stopped. Native classes check the real readers on Windows
+and macOS; the self-test (turnstile.py selftest) checks the caps there for real. The classes whose names begin with
+SolRead or with FirstRead to SixthRead guard against faults that an earlier version had, or that no other test would
+show; the letter and number in the names of their tests (N5, F01) only tell those faults apart. The PlatformRunGuards
+class: a class that takes another class's test parts carries its skips too. The WaitingRecords class: on every system a
+waiting job says why in status. The FlatpakElsewhere class: --flatpak is refused off the Linux layer. The RefusedAtOnce
+class: settings, a registry or a state folder that cannot be used are refused with one line and 2 before anything is
+queued. The HelpText class: --help names the commands first. The WindowsLauncher and GpuUsersOnWindows classes, with
+stand-ins: a .cmd file given by its bare name is refused, every wait for the step has a time limit, and status names GPU
+programs whole. The WindowsAtTheCap class: the internal step ends its job with 137 also when the cap leaves the step
+itself no memory, and Turnstile ends a job whose step has died.
 """
 from __future__ import annotations
 
@@ -230,7 +225,7 @@ class LinuxProcessorLimit(unittest.TestCase):
             smi.write_text("#!/bin/sh\ncase \"$1\" in --query-gpu*) echo '16376, 0, 16376';; *) ;; esac\n")
             smi.chmod(0o755)
             env = {**os.environ, "TURNSTILE_STATE": str(tmp / "state"), "TURNSTILE_CONFIG": str(cfg), "TURNSTILE_SMI": str(smi),
-                   "PYTHON_CPU_COUNT": "1000"}  # N7: an inherited override must not reach the limit the scope reads back
+                   "PYTHON_CPU_COUNT": "1000"}  # an inherited override must not reach the limit the scope reads back
             for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]), ("worker", ["--kind", "normal"])):
                 with self.subTest(route=route):
                     out = tmp / f"cpu-{route}"
@@ -725,7 +720,7 @@ class MacReaders(unittest.TestCase):
         self.assertIsNone(self.reader.usage(404))
 
     def test_processor_time_includes_the_children_the_process_has_waited_for(self):
-        own, children, footprint, parent = self.reader.usage(101)  # rusage_info_v1's child times (N3), apart (F05)
+        own, children, footprint, parent = self.reader.usage(101)  # rusage_info_v1's child times, apart
         self.assertAlmostEqual(own, 3_000_000_000 * 125 / 3 / 1e9)  # 125 s
         self.assertAlmostEqual(children, 1_500_000_000 * 125 / 3 / 1e9)  # 62.5 s
         self.assertEqual((footprint, parent), (300 << 20, 1))
@@ -865,7 +860,7 @@ class SessionLayer(unittest.TestCase):
         p = subprocess.Popen([sys.executable, "-c", polite], start_new_session=True)
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
         time.sleep(0.5)
-        os.kill(p.pid, signal.SIGSTOP)  # as option A leaves it between samples
+        os.kill(p.pid, signal.SIGSTOP)  # as the processor limit leaves it between samples
         turnstile.signal_session(p.pid, signal.SIGTERM)
         self.assertEqual(p.wait(timeout=10), 0)
         self.assertTrue(marker.exists())
@@ -1005,7 +1000,7 @@ class WindowsNative(unittest.TestCase):
 
     @unittest.skipIf("PYTHON_CPU_COUNT" in os.environ or "cpu_count" in sys._xoptions, "Python's own count is set")
     def test_the_thread_count_is_windows_own(self):
-        self.assertEqual(turnstile.machine_threads(), os.cpu_count())  # both GetActiveProcessorCount for every group (F09)
+        self.assertEqual(turnstile.machine_threads(), os.cpu_count())  # both GetActiveProcessorCount for every group
 
 
 @unittest.skipUnless(MACOS, "macOS itself")
@@ -1044,7 +1039,7 @@ class FakeSession:
                 and (p.get("until") is None or self.n < p["until"]))
 
     def members(self, session, near=()):
-        self.near.append(set(near))  # the processes the step names as possibly the session's (the third read's F01)
+        self.near.append(set(near))  # the processes the step names as possibly the session's
         if self.members_fail(self.n):
             raise OSError("synthetic: the session cannot be read")
         return [999] + [pid for pid in sorted(self.procs) if self.live(pid)]
@@ -1102,8 +1097,8 @@ def steady(cpu=0.0, footprint=1 << 20, parent=999):
 
 @unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts (its step sets a SIGHUP handler)")
 class SolReadSessionStep(unittest.TestCase):
-    """The Sol read's N1, N3 and N4 and its surviving mutant M09, on the session layer's step against a fake session (the
-    reader, the clock and the signals are fakes; the step's own code runs), and option A's charging of children."""
+    """The session layer's step against a fake session (the reader, the clock and the signals are fakes; the step's own
+    code runs), and how the processor limit charges children."""
 
     def test_N1_a_process_whose_use_stays_unreadable_stops_the_job(self):
         s = FakeSession({10: {"usage": lambda n: None}})
@@ -1201,7 +1196,7 @@ class SolReadProcReader(unittest.TestCase):
         self.addCleanup(lambda: (parent.kill(), parent.wait(), parent.stdout.close()))
         self.assertEqual(parent.stdout.readline().strip(), "waited")
         reading = turnstile.ProcReader().usage(parent.pid)
-        self.assertGreaterEqual(reading[1], 0.28)  # the child's time, as the parent's children's time (F05)
+        self.assertGreaterEqual(reading[1], 0.28)  # the child's time, as the parent's children's time
         self.assertLess(reading[0], 0.28)  # the parent itself only waited
         self.assertGreater(reading[2], 0)
         self.assertEqual(reading[3:], (os.getpid(),))
@@ -1235,7 +1230,7 @@ class SolReadThreadCount(unittest.TestCase):
 
 
 class SolReadSupervisor(unittest.TestCase):
-    """N9 and N11 in run_supervised, the side of Turnstile that starts the internal step; the step is a fake."""
+    """run_supervised, the side of Turnstile that starts the internal step; the step is a fake."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -1313,7 +1308,8 @@ class SolReadSupervisor(unittest.TestCase):
 
 
 class SolReadCommands(unittest.TestCase):
-    """N11 in main and in the steps, and N13's Linux status."""
+    """A command that cannot be found or started, in main and in the steps; and the status on Linux when the cap stops
+    only a process the job left behind."""
 
     def test_N11_a_command_that_cannot_be_found_is_refused_with_2_before_any_wait(self):
         for route, options in (("cap", []), ("run", ["--class", "other", "--mem", "0"]), ("worker", ["--kind", "normal"])):
@@ -1362,7 +1358,7 @@ class SolReadCommands(unittest.TestCase):
         child = mock.Mock(pid=99999999)
         child.wait.return_value = 0
 
-        def start(cmd, pass_fds=(), **_kwargs):  # the exec step in the scope reports that the job started (F03)
+        def start(cmd, pass_fds=(), **_kwargs):  # the exec step in the scope reports that the job started
             os.write(pass_fds[-1], b"S")
             return child
 
@@ -1387,7 +1383,7 @@ class SolReadCommands(unittest.TestCase):
 
 
 class SolReadWording(unittest.TestCase):
-    """N5, N12 and N13: what the README and the docstring promise, narrowed to what the code keeps."""
+    """What the README and the docstring promise: no more than the code keeps."""
     readme = " ".join((HERE.parent / "README.md").read_text(encoding="utf-8").split())
     doc = " ".join(turnstile.__doc__.split())
 
@@ -1409,7 +1405,8 @@ class SolReadWording(unittest.TestCase):
 
 
 class SolReadWindows(unittest.TestCase):
-    """N5, N6, N10 and N11 on the Windows layer, against the fake kernel32; the two surviving mutants M05 and M06."""
+    """The Windows layer against the fake kernel32: the documented constants and flags, a cap that Windows reports late
+    or not at all, a stop without a handle, a liveness wait that fails, and a command that cannot be started."""
     setUp, step = WindowsLayer.setUp, WindowsLayer.step
 
     def test_M05_M06_the_constants_have_the_documented_values(self):
@@ -1487,7 +1484,8 @@ class SolReadWindows(unittest.TestCase):
 
 @unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts")
 class SolReadSessionLayer(unittest.TestCase):
-    """N2, N3, N8 and N11 on the macOS layer for real (on Linux with /proc readers)."""
+    """The macOS layer for real (on Linux with /proc readers): who may run the internal step, a command it cannot start,
+    many short children, and a job left stopped."""
     setUp, tool, step = SessionLayer.setUp, SessionLayer.tool, SessionLayer.step
 
     def job(self, spec, command, leader=True, env=None):
@@ -1533,7 +1531,7 @@ class SolReadSessionLayer(unittest.TestCase):
         p = self.step({"cores": 0.2}, [sys.executable, "-c", churn])
         self.assertEqual(p.wait(timeout=120), 0)
         used, elapsed = json.loads(out.read_text())
-        self.assertGreater(used, 1.0)  # enough work that the allowance below cannot hide a wrong limit (F07)
+        self.assertGreater(used, 1.0)  # enough work that the allowance below cannot hide a wrong limit
         allowance = turnstile.BURST_SECONDS * 0.2 + turnstile.TICK  # the banked credit, and one sample's overshoot
         self.assertGreaterEqual(elapsed, (used - allowance) / (0.2 * 1.15), (used, elapsed))  # uncapped: about used
 
@@ -1612,9 +1610,8 @@ def until(test, seconds=10.0) -> bool:
 
 @unittest.skipIf(WINDOWS, "the session layer's records (on Windows a job object stands for the session)")
 class FirstReadSessionIdentity(unittest.TestCase):
-    """F02 of the first read: a session id counts as the job's only while it is still the job's, and the step records
-    its session itself before the job starts, so a job is found and continued even when Turnstile was killed before it
-    wrote the job's session."""
+    """A session id counts as the job's only while it is still the job's, and the step records its session itself before
+    the job starts, so a job is found and continued even when Turnstile was killed before it wrote the job's session."""
     setUp, tool, step = SessionLayer.setUp, SessionLayer.tool, SessionLayer.step
 
     def gone(self) -> int:
@@ -1708,7 +1705,6 @@ class FirstReadSessionIdentity(unittest.TestCase):
         self.assertTrue(stopped(other.pid))
 
     def test_F02_the_job_s_own_session_still_counts_after_its_step_has_gone(self):
-        """A guard: it passed on the version the first read saw, which already counted this session as the job's."""
         leader = subprocess.Popen(["sh", "-c", "sleep 60 </dev/null >/dev/null 2>&1 & echo $!; read _"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True, start_new_session=True)
         member = int(leader.stdout.readline())
@@ -1842,8 +1838,7 @@ class FirstReadSessionIdentity(unittest.TestCase):
 
 @unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts, borrowed from SessionLayer")
 class FirstReadRecovery(unittest.TestCase):
-    """F07 (4) of the first read: the GPU queue (run) and cap continue a job left stopped, as worker does (test_N2).
-    These close a gap in the tests: they passed on the version the first read saw, which already did this."""
+    """The GPU queue (run) and cap continue a job left stopped, as worker does (SolReadSessionLayer)."""
     setUp, tool, step = SessionLayer.setUp, SessionLayer.tool, SessionLayer.step
 
     def left_stopped(self, where: str) -> pathlib.Path:
@@ -1898,8 +1893,8 @@ class FirstReadRecovery(unittest.TestCase):
 
 
 class FirstReadSupervisorStart(unittest.TestCase):
-    """F04 of the first read: the launcher records the job's session or job object before anything that can raise, so
-    its wait always knows what to wait for; the step refuses a job whose processor limit it cannot set."""
+    """The launcher records the job's session or job object before anything that can raise, so its wait always knows
+    what to wait for; the step refuses a job whose processor limit it cannot set."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -1968,7 +1963,6 @@ class FirstReadSupervisorStart(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts (its step sets a SIGHUP handler)")
     def test_F04_the_step_s_limit_is_half_the_threads_or_the_spec_s_share(self):
-        """A guard: it passed on the version the first read saw, which already set these limits."""
         for spec, threads, cores in (({"cpu": True}, 6, 3.0), ({"cpu": True, "cores": 0.5}, None, 0.5)):
             with self.subTest(spec=spec), mock.patch.object(turnstile, "machine_threads", return_value=threads), \
                     mock.patch.object(turnstile, "Duty", wraps=turnstile.Duty) as duty:
@@ -1981,9 +1975,8 @@ class FirstReadSupervisorStart(unittest.TestCase):
 
 
 class FirstReadLow(unittest.TestCase):
-    """F08 (2) and F09 of the first read: an unreadable session is reported as one; a process whose session cannot be
-    read makes the membership unreadable; the step's result, spec and caps are checked whole; Windows' thread count and
-    command search are Windows' own."""
+    """An unreadable session is reported as one; a process whose session cannot be read makes the membership unreadable;
+    the step's result, spec and caps are checked whole; Windows' thread count and command search are Windows' own."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -2033,7 +2026,7 @@ class FirstReadLow(unittest.TestCase):
 
         session = os.getsid(0)
         with mock.patch.object(pathlib.Path, "read_text", autospec=True, side_effect=read):
-            self.assertIn(os.getpid(), turnstile.ProcReader().members(session))  # placed by getsid (third read, F01)
+            self.assertIn(os.getpid(), turnstile.ProcReader().members(session))  # placed by getsid
             with mock.patch.object(turnstile.os, "getsid", side_effect=PermissionError(1, "synthetic")), \
                     self.assertRaises(OSError):
                 turnstile.ProcReader().members(session, {os.getpid()})
@@ -2111,8 +2104,8 @@ class FirstReadLow(unittest.TestCase):
 
 
 class SecondReadState(unittest.TestCase):
-    """F12 of the second read: status reads the owner's hold as run does, the queue takes only the tickets Turnstile
-    writes, and status flags a capped job's record it cannot read."""
+    """Status reads the owner's hold as run does, the queue takes only the tickets Turnstile writes, and status flags a
+    capped job's record it cannot read."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -2160,10 +2153,9 @@ class SecondReadState(unittest.TestCase):
 
 
 class SecondReadWording(unittest.TestCase):
-    """F10 of the second read: the wording the first and later changes gave the README and the docstring, each passage
-    checked whole, so a negation or a contradiction beside it cannot pass; and (F06 of the third read) each passage
-    once, with the words a sentence about the same thing would use counted outside it, so a new sentence that uses
-    them fails here until it is read and the count is set again."""
+    """What the README and the docstring say of the exit status and of a stopped job: each passage checked whole, so a
+    negation or a contradiction beside it cannot pass, and once, with the words a sentence about the same thing would
+    use counted outside it, so a new sentence that uses them fails here until it is read and the count is set again."""
     readme = " ".join((HERE.parent / "README.md").read_text(encoding="utf-8").split())
     doc = " ".join(turnstile.__doc__.split())
 
@@ -2201,9 +2193,6 @@ class SecondReadWording(unittest.TestCase):
                          {"ends with": 0, "exit": 0})
 
     def test_F10_the_commands_that_continue_a_stopped_job_are_named_whole(self):
-        """Its first form passed on the version the second read saw, whose sentences were already these; the counts
-        are the third read's F06, the README's set again for the fourth read's F02 (a stop or a continue still reaches
-        the processes that can be read)."""
         for text, start, sentence, others in (
                 (self.doc, "If Turnstile and the internal step are both killed", (
                     "If Turnstile and the internal step are both killed, a process the step had stopped stays stopped "
@@ -2219,8 +2208,8 @@ class SecondReadWording(unittest.TestCase):
 
 
 class FirstReadDuty(unittest.TestCase):
-    """F05 of the first read: option A charges each processor second once. The readings are each process's own
-    seconds and its waited-for children's seconds; one busy thread's limit, samples 0.1 s apart."""
+    """The processor limit on macOS charges each processor second once. The readings are each process's own seconds and
+    its waited-for children's seconds; one busy thread's limit, samples 0.1 s apart."""
 
     def debt(self, samples, cores=1.0):
         d = turnstile.Duty(cores)
@@ -2295,11 +2284,10 @@ class FirstReadDuty(unittest.TestCase):
 
 
 class ThirdReadMembership(unittest.TestCase):
-    """F01 of the third read: a process whose session cannot be read makes a session's membership unreadable only when
-    it may be the session's: a member at the caller's last reading, or a process whose parent, where that can be read,
-    is such a member or one just read. Any other is left out, so a process of another user that cannot be read no
-    longer refuses, stops or holds every job. On Linux the /proc reader asks getsid, which needs no permission, for a
-    process whose /proc entry it cannot read. Each test says whether it fails on the eighth tree."""
+    """A process whose session cannot be read makes a session's membership unreadable only when it may be the session's:
+    a member at the caller's last reading, or a process whose parent, where that can be read, is such a member or one
+    just read. Any other is left out, so a process of another user that cannot be read refuses, stops or holds no job.
+    On Linux the /proc reader asks getsid, which needs no permission, for a process whose /proc entry it cannot read."""
 
     def setUp(self):
         self.lib = FakeLibSystem()
@@ -2321,12 +2309,10 @@ class ThirdReadMembership(unittest.TestCase):
             return self.rd.members(session, *near)
 
     def test_F01_an_unrelated_process_that_cannot_be_read_is_left_out(self):
-        """Fails on the eighth tree, which raises."""
         self.assertEqual(self.members(101), [101, 102])
 
     def test_F01_a_process_whose_session_and_parent_cannot_be_read_is_left_out(self):
-        """Fails on the eighth tree, which raises. The limit of the design: a child of 102 that hides both is not
-        found; the README says so."""
+        """The limit of the design: a child of 102 that hides both is not found; the README says so."""
         self.lib.processes[103] = {"sid": 101, "ticks": 0, "footprint": 0, "start": (1_700_000_002, 0), "ppid": 102}
         self.hidden = {103}
         bsdinfo = self.rd.bsdinfo
@@ -2334,15 +2320,12 @@ class ThirdReadMembership(unittest.TestCase):
             self.assertEqual(self.members(101), [101, 102])
 
     def test_F01_a_child_of_a_member_that_cannot_be_read_makes_it_unreadable(self):
-        """A guard: the eighth tree raised for every process it could not read, this one included."""
         self.lib.processes[103] = {"sid": 101, "ticks": 0, "footprint": 0, "start": (1_700_000_002, 0), "ppid": 102}
         self.hidden = {103}
         with self.assertRaises(OSError):
             self.members(101)
 
     def test_F01_a_member_of_the_last_reading_that_cannot_be_read_makes_it_unreadable(self):
-        """Errors on the eighth tree, whose readers take no members of a last reading (TypeError). It guards what that
-        tree did: it raised for every process it could not read."""
         self.lib.processes[102]["ppid"] = 1  # not a child of a member: only the last reading names it
         self.hidden = {102}
         with self.assertRaises(OSError):
@@ -2351,7 +2334,6 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the /proc readers")
     def test_F01_the_proc_reader_asks_getsid_for_a_process_it_cannot_read(self):
-        """Fails on the eighth tree, which raises for both processes."""
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
@@ -2370,8 +2352,6 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the /proc readers")
     def test_F01_the_proc_reader_cannot_place_a_member_of_its_last_reading(self):
-        """Errors on the eighth tree, whose readers take no members of a last reading (TypeError). It guards what that
-        tree did: it raised for every process it could not read."""
         me, session, real_read, real_getsid = os.getpid(), os.getsid(0), pathlib.Path.read_text, os.getsid
 
         def read(path, *args, **kwargs):
@@ -2391,7 +2371,6 @@ class ThirdReadMembership(unittest.TestCase):
             self.assertNotIn(me, turnstile.ProcReader().members(session))  # no reading named it, its parent unread
 
     def test_F01_an_unrelated_process_that_cannot_be_read_refuses_no_job(self):
-        """Fails on the eighth tree, whose layer check refuses every job on such a machine."""
         with mock.patch.object(turnstile, "reader", return_value=self.rd), mock.patch.object(turnstile, "LAYER", "session"), \
                 mock.patch.object(turnstile, "machine_threads", return_value=8), \
                 mock.patch.object(turnstile.os, "getpid", return_value=101), \
@@ -2400,7 +2379,6 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F01_the_launcher_releases_an_empty_session_beside_an_unrelated_unreadable_process(self):
-        """Fails on the eighth tree, which keeps the grant while the unrelated process lives."""
         del self.lib.processes[101], self.lib.processes[102]  # every process of the job's session has ended
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
@@ -2415,7 +2393,6 @@ class ThirdReadMembership(unittest.TestCase):
         kill.assert_not_called()
 
     def test_F01_turnstile_s_own_process_that_cannot_be_read_still_refuses(self):
-        """A guard: the eighth tree refused too, as it did for any process it could not read."""
         self.hidden = {101}
         with mock.patch.object(turnstile, "reader", return_value=self.rd), mock.patch.object(turnstile, "LAYER", "session"), \
                 mock.patch.object(turnstile, "machine_threads", return_value=8), \
@@ -2424,7 +2401,6 @@ class ThirdReadMembership(unittest.TestCase):
             self.assertIn("process readers cannot be used", turnstile.layer_problem({"memory_groups": True}))
 
     def test_F01_a_session_whose_leader_cannot_be_read_still_holds_its_grant(self):
-        """A guard: the eighth tree held it too, as it did for any process it could not read."""
         del self.lib.processes[102]
         self.hidden = {101}
         with mock.patch.object(turnstile, "reader", return_value=self.rd), mock.patch.object(turnstile, "SYSTEM", "macos"), \
@@ -2445,8 +2421,7 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F01_the_launcher_keeps_the_grant_of_a_member_it_can_no_longer_read(self):
-        """A guard: the eighth tree kept it too, as it did while any process could not be read. The member is named by
-        the launcher's last reading, though its parent has ended."""
+        """The member is named by the launcher's last reading, though its parent has ended."""
         del self.lib.processes[101]
         self.lib.processes[102]["ppid"] = 1  # the step has gone; 102 was given to the system's first process
         naps = iter(range(10))
@@ -2463,7 +2438,6 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F01_the_launcher_keeps_the_grant_while_the_session_s_leader_cannot_be_read(self):
-        """A guard: the eighth tree kept it too, as it did while any process could not be read."""
         del self.lib.processes[102]
         self.hidden = {101}
         with self.assertRaisesRegex(RuntimeError, "still waiting"):
@@ -2471,7 +2445,6 @@ class ThirdReadMembership(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer's POSIX parts (its step sets a SIGHUP handler)")
     def test_F01_the_step_names_the_members_of_its_last_reading(self):
-        """Fails on the eighth tree, whose step asks for the membership without naming them."""
         s = FakeSession({10: {"usage": steady(), "until": 4}, 11: {"usage": steady(), "from": 1, "until": 3}})
         code, _result = s.run({})
         self.assertEqual(code, 0)
@@ -2480,9 +2453,8 @@ class ThirdReadMembership(unittest.TestCase):
 
 
 class ThirdReadRecords(unittest.TestCase):
-    """F04 and F05 (2) of the third read: a record or a ticket counts only with a whole-number pid above 0, a ticket only
-    with the fields status prints, as run writes them; status never fails on a damaged record, and it lists a step
-    record it cannot read."""
+    """A record or a ticket counts only with a whole-number pid above 0, a ticket only with the fields status prints, as
+    run writes them; status never fails on a damaged record, and it lists a step record it cannot read."""
     status = SecondReadState.status
 
     def setUp(self):
@@ -2490,7 +2462,6 @@ class ThirdReadRecords(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
 
     def test_F04_a_record_names_a_whole_number_pid_above_0(self):
-        """Fails on the eighth tree, which takes true, false, 0 and -1 as pids."""
         p = self.tmp / "holder.json"
         for pid, state in ((True, "unreadable"), (False, "unreadable"), (0, "unreadable"), (-1, "unreadable"),
                            (7.0, "unreadable"), ("7", "unreadable"), (7, "ok")):
@@ -2499,8 +2470,7 @@ class ThirdReadRecords(unittest.TestCase):
                 self.assertEqual(turnstile.record_state(p)[0], state)
 
     def test_F04_the_queue_takes_a_pid_above_0_and_the_fields_status_prints(self):
-        """Fails on the eighth tree, which takes pids 0 and -1 (on this machine kill(-1, 0) finds a process, so such a
-        ticket is kept for ever) and tickets without the fields status prints."""
+        """On Linux kill(-1, 0) finds a process, so a ticket with pid -1 would be kept for ever."""
         queue = self.tmp / "queue"
         queue.mkdir()
         good = {"id": "good", "owner": "o", "class": "other", "project": None, "mem_mib": 1, "max_minutes": 1.5,
@@ -2522,8 +2492,6 @@ class ThirdReadRecords(unittest.TestCase):
             self.assertIn("Waiting: 1\n  1. o (other), 1 MiB, 1.5 min, queued 2026-11-17T00:00:00", self.status())
 
     def test_F04_status_never_fails_on_a_record_that_names_only_a_pid(self):
-        """Fails on the eighth tree: a KeyError for the owner of a holder, capped or slot record naming only a live
-        pid (and, behind it, a ValueError for a RAM cap that is not a number)."""
         base = self.tmp
         for where in ("holder.json", "capped/x.json", "slots/normal-0.json"):
             for i, record in enumerate(({"pid": os.getpid()}, {"pid": os.getpid(), "ram_gib": "lots"})):
@@ -2535,7 +2503,6 @@ class ThirdReadRecords(unittest.TestCase):
         self.tmp = base  # the folder setUp's clean-up removes
 
     def test_F05_status_lists_a_step_record_it_cannot_read(self):
-        """Fails on the eighth tree, whose status says nothing of it."""
         (self.tmp / "jobs").mkdir()
         (self.tmp / "jobs" / "turnstile-cap-1.step.json").write_text("not json")
         (self.tmp / "jobs" / "turnstile-cap-2.step.json").write_text(json.dumps({"pid": 7, "session": 7}))
@@ -2545,10 +2512,9 @@ class ThirdReadRecords(unittest.TestCase):
 
 
 class ThirdReadSession(unittest.TestCase):
-    """F05 (1) of the third read: a live process holding the session's id, while the job's start or that process's own
-    cannot be read, cannot be told from a new session that was given the id. It keeps the grant taken, as before, but
-    gets no signal from a record once Turnstile has waited for the step (until then the step's pid is not given
-    again)."""
+    """A live process holding the session's id, while the job's start or that process's own cannot be read, cannot be
+    told from a new session that was given the id. It keeps the grant taken, but gets no signal from a record once
+    Turnstile has waited for the step (until then the step's pid is not given again)."""
     cases = (("the job's start was not recorded", None, "later"), ("the process's start cannot be read", "then", None))
 
     def setUp(self):
@@ -2564,7 +2530,6 @@ class ThirdReadSession(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F05_the_launcher_sends_no_signal_to_a_session_it_cannot_tell_but_keeps_the_grant(self):
-        """Fails on the eighth tree, which continues that session."""
         for case, recorded, now in self.cases:
             with self.subTest(case=case), contextlib.ExitStack() as stack:
                 sent = self.layer(stack, now)
@@ -2580,7 +2545,6 @@ class ThirdReadSession(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F05_a_stop_after_the_step_was_waited_for_goes_to_no_session_it_cannot_tell(self):
-        """Fails on the eighth tree, which sends it."""
         for case, recorded, now in self.cases:
             with self.subTest(case=case), contextlib.ExitStack() as stack:
                 sent = self.layer(stack, now)
@@ -2590,8 +2554,7 @@ class ThirdReadSession(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F05_a_stop_before_the_step_was_waited_for_reaches_its_session(self):
-        """A guard: what the eighth tree already did. Until Turnstile has waited for the step, its pid is not given
-        again."""
+        """Until Turnstile has waited for the step, its pid is not given again."""
         for case, recorded, now in self.cases:
             with self.subTest(case=case), contextlib.ExitStack() as stack:
                 sent = self.layer(stack, now)
@@ -2601,8 +2564,7 @@ class ThirdReadSession(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F05_recovery_continues_no_session_it_cannot_tell(self):
-        """A guard: what the eighth tree already did. recover_stopped returns while a process with the step's pid
-        lives and its start cannot be compared."""
+        """recover_stopped returns while a process with the step's pid lives and its start cannot be compared."""
         for case, recorded, now in self.cases:
             with self.subTest(case=case), contextlib.ExitStack() as stack:
                 sent = self.layer(stack, now, alive=lambda pid: pid == 4242)
@@ -2613,10 +2575,10 @@ class ThirdReadSession(unittest.TestCase):
 
 
 class ThirdReadWording(unittest.TestCase):
-    """F06 of the third read: a sentence added elsewhere in the README or the docstring that contradicts the exit status
-    or the commands that continue a stopped job fails the wording tests (SecondReadWording), since they also count,
-    outside the passages they check, the words such a sentence would use. No wording test catches every
-    contradiction: these are sentences written to contradict those passages, and one like them."""
+    """A sentence added elsewhere in the README or the docstring that contradicts the exit status or the commands that
+    continue a stopped job fails the wording tests (SecondReadWording), since they also count, outside the passages they
+    check, the words such a sentence would use. No wording test catches every contradiction: these are sentences written
+    to contradict those passages, and one like them."""
     added = ("If Turnstile was killed too, a process the step had stopped is never continued.",
              "A command that cannot be started ends with 0.", "A command that cannot be started exits with 0.",
              "Exit code 0 is given to a command that cannot be started too.")
@@ -2624,7 +2586,6 @@ class ThirdReadWording(unittest.TestCase):
              "doc": "If Turnstile and the internal step are both killed, nothing the step stopped runs again."}
 
     def test_F06_a_contradiction_added_at_the_end_fails_the_wording_tests(self):
-        """Fails on the eighth tree, whose wording tests all pass with each of these sentences added."""
         names = sorted(n for n in dir(SecondReadWording) if n.startswith("test_"))
         for where in ("readme", "doc"):
             for sentence in (*self.added, self.again[where]):
@@ -2641,11 +2602,10 @@ class ThirdReadWording(unittest.TestCase):
 
 
 class ThirdReadMemoryFloor(unittest.TestCase):
-    """F07 (3) of the third read: on Linux a --ram below 1 MiB is written as MemoryMax=1M, never 0M, as on Windows and
-    macOS a cap below one byte is written as 1 byte."""
+    """On Linux a --ram below 1 MiB is written as MemoryMax=1M, never 0M, as on Windows and macOS a cap below one byte
+    is written as 1 byte."""
 
     def test_F07_a_cap_below_1_mib_is_written_as_1_mib_on_linux(self):
-        """Fails on the eighth tree, which writes MemoryMax=0M."""
         with mock.patch.object(turnstile, "LAYER", "linux"), mock.patch.object(turnstile, "machine_threads", return_value=28):
             small = turnstile.grouped({}, "turnstile-cap-1", 0.0004, ["true"])[0]
             usual = turnstile.grouped({}, "turnstile-cap-1", 1.5, ["true"])[0]
@@ -2654,14 +2614,12 @@ class ThirdReadMemoryFloor(unittest.TestCase):
 
 
 class ThirdReadSelftest(unittest.TestCase):
-    """F10 (1) of the third read: the self-test's processor check, its bounds tested. A job with every thread busy for
-    4 s passes with at least half the share its limit allows (half the threads for 4 s) and at most a quarter over it,
-    plus half a second; short of that bound, the result says whether the machine was busy (the load average at or
-    above half the threads before the check), and the check fails either way."""
+    """The self-test's processor check and its bounds. A job with every thread busy for 4 s passes with at least half
+    the share its limit allows (half the threads for 4 s) and at most a quarter over it, plus half a second; short of
+    that bound, the result says whether the machine was busy (the load average at or above half the threads before the
+    check), and the check fails either way."""
 
     def test_F10_the_check_needs_half_the_share_and_at_most_a_quarter_over_it(self):
-        """Errors on the eighth tree, which had no share_check (AttributeError): the bound was in the self-test alone,
-        with no test."""
         for used, ok in ((8.0, True), (7.9, False), (12.0, True), (20.5, True), (20.6, False), (None, False)):
             with self.subTest(used=used):
                 passed, facts = turnstile.share_check(used, 8, 0.0)
@@ -2669,8 +2627,6 @@ class ThirdReadSelftest(unittest.TestCase):
                 self.assertEqual((facts["allowed_cpu_seconds"], facts["least_cpu_seconds"]), (16.0, 8.0))
 
     def test_F10_a_job_short_of_its_share_on_a_busy_machine_says_so(self):
-        """Errors on the eighth tree, which had no share_check (AttributeError) and did not tell a busy machine from a
-        stalled job."""
         for used, load, busy in ((5.0, 4.0, True), (5.0, 3.9, False), (5.0, None, False), (12.0, 30.0, False)):
             with self.subTest(used=used, load=load):
                 passed, facts = turnstile.share_check(used, 8, load)
@@ -2680,12 +2636,10 @@ class ThirdReadSelftest(unittest.TestCase):
 
 
 class ThirdReadWindows(unittest.TestCase):
-    """F11 (3) of the third read: once the job object counts no process, no stop uses Turnstile's handle to it, which
-    the wait has closed."""
+    """Once the job object counts no process, no stop uses Turnstile's handle to it, which the wait has closed."""
     setUp = WindowsLayer.setUp
 
     def test_F11_no_stop_uses_the_job_s_handle_once_the_wait_has_closed_it(self):
-        """Fails on the eighth tree, whose kill after the wait goes to the closed handle."""
         self.k.jobs["Local\\j"] = {"set": {}, "assigned": 1}
         counts = iter([1, 0])
         self.k.active = lambda: next(counts)
@@ -2702,19 +2656,17 @@ class ThirdReadWindows(unittest.TestCase):
 
 
 class ThirdReadHygiene(unittest.TestCase):
-    """F11 (2) of the third read: step_result checks a result's peak use once."""
+    """step_result checks a result's peak use once."""
 
     def test_F11_step_result_checks_the_peak_once(self):
-        """Fails on the eighth tree, which checks it twice."""
         import inspect
         self.assertEqual(inspect.getsource(turnstile.step_result).count('whole(done["peak_bytes"])'), 1)
 
 
 class ThirdReadSearch(unittest.TestCase):
-    """F08 (1) and (2) of the third read, Windows' own search for a program (windows_finds): a name that ends with a
-    period is looked for as it is, on every Python (before 3.14 pathlib gives such a name no suffix, so .exe was
-    added), and a place that cannot be read is passed over, not a traceback. Both showed under Python 3.12, which
-    GitHub's runners use; these tests run under it too."""
+    """Windows' own search for a program (windows_finds): a name that ends with a period is looked for as it is, on
+    every Python (before 3.14 pathlib gives such a name no suffix), and a place that cannot be read is passed over, not
+    a traceback."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -2730,8 +2682,6 @@ class ThirdReadSearch(unittest.TestCase):
             return turnstile.windows_finds(name)
 
     def test_F08_a_name_that_ends_with_a_period_gets_no_exe(self):
-        """Fails on the ninth tree under Python 3.12, whose pathlib gives 'tool.' no suffix, so the search looks for
-        'tool..exe' (3.13 not tried); passes there under 3.14 and later."""
         dot, exe = self.tmp / "dot", self.tmp / "exe"
         dot.mkdir()
         exe.mkdir()
@@ -2743,8 +2693,6 @@ class ThirdReadSearch(unittest.TestCase):
         self.assertFalse(self.finds(str(exe / "tool.")))
 
     def test_F08_a_place_that_cannot_be_read_is_passed_over(self):
-        """Errors on the ninth tree under every Python: the error of is_file is not caught, so it reaches this test, as
-        it would reach main as a traceback."""
         found, refused, real = self.tmp / "found", self.tmp / "refused", pathlib.Path.is_file
         found.mkdir()
         (found / "tool.exe").write_bytes(b"MZ")
@@ -2763,8 +2711,8 @@ class ThirdReadSearch(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS or os.geteuid() == 0, "a folder with mode 000 stops only a user who is not root, on POSIX")
     def test_F08_a_folder_that_cannot_be_searched_and_a_name_too_long_are_passed_over(self):
-        """Errors on the ninth tree under Python 3.12, whose is_file raises PermissionError and OSError (errno 36) for
-        these, which reach this test uncaught; passes there under 3.14 and later, whose is_file gives False."""
+        """Before Python 3.14 is_file raises PermissionError and OSError (errno 36) for these; from then on it gives
+        False."""
         shut, found = self.tmp / "shut", self.tmp / "found"
         shut.mkdir()
         found.mkdir()
@@ -2780,11 +2728,11 @@ class ThirdReadSearch(unittest.TestCase):
 
 
 class FourthReadSignals(unittest.TestCase):
-    """F02 of the fourth read: when a session's membership cannot be read whole, a stop or a continue still reaches the
-    processes that can be read (signal_session, which says how many a signal reached); the wait continues, at each
-    reading, each member it has not continued yet, and keeps the members of a reading it could not read whole near, so
-    one of them that hides later still keeps the grant; and the recovery says it continued a session only once a signal
-    reached one of its processes."""
+    """When a session's membership cannot be read whole, a stop or a continue still reaches the processes that can be
+    read (signal_session, which says how many a signal reached); the wait continues, at each reading, each member it has
+    not continued yet, and keeps the members of a reading it could not read whole near, so one of them that hides later
+    still keeps the grant; and the recovery says it continued a session only once a signal reached one of its
+    processes."""
 
     def setUp(self):
         self.lib = FakeLibSystem()
@@ -2824,7 +2772,6 @@ class FourthReadSignals(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer's signals")
     def test_F02_a_stop_reaches_the_members_that_can_be_read(self):
-        """Fails on the ninth tree, which sends nothing while one member cannot be read."""
         with contextlib.ExitStack() as stack:
             kill = self.layer(stack)
             reached = turnstile.signal_session(101, signal.SIGTERM)
@@ -2834,7 +2781,6 @@ class FourthReadSignals(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer's signals")
     def test_F02_signal_session_counts_the_processes_a_signal_reached(self):
-        """Errors on the ninth tree, whose signal_session takes no members (TypeError)."""
         def kill(pid, _signum):
             if pid == 102:
                 raise ProcessLookupError(pid)
@@ -2850,7 +2796,6 @@ class FourthReadSignals(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F02_the_wait_continues_each_member_once_as_it_can_be_read(self):
-        """Fails on the ninth tree, which continued the session once, before its first reading, and so nothing here."""
         naps = iter(range(10))
 
         def sleep(_seconds):
@@ -2869,7 +2814,6 @@ class FourthReadSignals(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F02_a_member_read_while_the_session_could_not_be_read_whole_keeps_the_grant(self):
-        """Fails on the ninth tree, whose wait kept only its last whole reading near and so let 102 go."""
         naps = iter(range(10))
 
         def sleep(_seconds):
@@ -2886,7 +2830,6 @@ class FourthReadSignals(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "the macOS layer")
     def test_F02_the_recovery_says_it_continued_a_session_only_once_a_signal_reached_it(self):
-        """Fails on the ninth tree, which marks the session continued, and says so, though no signal reached it."""
         session = 987654
         self.addCleanup(turnstile._continued.discard, session)
         record = {"id": "r", "owner": "t", "pid": 4241, "pid_started": "x", "session": session, "child_pid": session,
@@ -2906,10 +2849,9 @@ class FourthReadSignals(unittest.TestCase):
 
 
 class FourthReadRecords(unittest.TestCase):
-    """F03 of the fourth read, and two more of its kind: a record or a ticket names a pid only within the range of the
-    system's type for one (2**31 - 1; on Windows 2**32 - 1), a child_pid counts only when it is a pid, a count or a cap
-    only when it is a finite number at or above 0, and a scope or a Windows job name that cannot be asked about keeps
-    the grant; status never fails on any of them."""
+    """A record or a ticket names a pid only within the range of the system's type for one (2**31 - 1; on Windows 2**32
+    - 1), a child_pid counts only when it is a pid, a count or a cap only when it is a finite number at or above 0, and
+    a scope or a Windows job name that cannot be asked about keeps the grant; status never fails on any of them."""
     dead = 2 ** 31 - 1  # a pid no process has here (Linux's pid_max is at most 2**22; macOS's is lower)
 
     def setUp(self):
@@ -2932,7 +2874,6 @@ class FourthReadRecords(unittest.TestCase):
         (self.tmp / where).write_text(json.dumps(record))
 
     def test_F03_a_pid_beyond_the_range_of_the_system_s_type_is_not_a_pid(self):
-        """Fails on the ninth tree, which takes any whole number above 0."""
         for system, top in (("linux", 2 ** 31 - 1), ("macos", 2 ** 31 - 1), ("windows", 2 ** 32 - 1)):
             with self.subTest(system=system), mock.patch.object(turnstile, "SYSTEM", system):
                 self.assertTrue(turnstile.is_pid(top))
@@ -2940,8 +2881,6 @@ class FourthReadRecords(unittest.TestCase):
                 self.assertFalse(turnstile.is_pid(10 ** 20))
 
     def test_F03_status_never_fails_on_a_pid_beyond_that_range(self):
-        """Errors on the ninth tree: os.kill raises OverflowError for the holder's pid (and, behind it, for a slot's
-        child_pid and session)."""
         self.write("holder.json", {"pid": 10 ** 20, "owner": "x"})
         self.write("slots/normal-0.json", {"pid": self.dead, "child_pid": 10 ** 20, "session": 10 ** 20, "owner": "y"})
         self.write("queue/t.json", {"id": "t", "owner": "o", "class": "other", "project": None, "mem_mib": 1,
@@ -2954,9 +2893,7 @@ class FourthReadRecords(unittest.TestCase):
         self.assertIsNone(turnstile.job_session({"session": 10 ** 20, "child_pid": 10 ** 20}))
 
     def test_F03_status_never_fails_on_a_child_pid_that_is_not_a_pid(self):
-        """Errors on the ninth tree: a TypeError for a list in the set of the holder's pids, or in os.kill for a slot
-        whose launcher has gone, and a ValueError for a NUL in the path of the memory group's file. "self" would have
-        read Turnstile's own memory group as the job's."""
+        """The child_pid "self" would read Turnstile's own memory group as the job's."""
         base = self.tmp
         for i, child in enumerate(([1], "a\x00b", {"x": 1}, 10 ** 20, True, "self")):
             with self.subTest(child_pid=child):
@@ -2974,14 +2911,11 @@ class FourthReadRecords(unittest.TestCase):
         self.tmp = base  # the folder setUp's clean-up removes
 
     def test_F03_a_memory_group_file_that_is_not_utf_8_gives_no_group(self):
-        """Errors on the ninth tree: the UnicodeDecodeError, a ValueError, reaches this test from cgroup_of."""
         bad = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "synthetic: not UTF-8")
         with mock.patch.object(pathlib.Path, "read_text", side_effect=bad):
             self.assertIsNone(turnstile.cgroup_of(os.getpid()))
 
     def test_F03_a_count_or_a_cap_is_a_finite_number_at_or_above_0(self):
-        """Fails on the ninth tree, which takes -1, NaN and infinity; errors there for a cap too large for a float,
-        whose OverflowError reaches this test from status."""
         for x, ok in ((0, True), (1.5, True), (-1, False), (-0.5, False), (float("nan"), False), (float("inf"), False),
                       (10 ** 400, False), (True, False), ("1", False)):
             with self.subTest(x=x):
@@ -3002,9 +2936,6 @@ class FourthReadRecords(unittest.TestCase):
         self.tmp = base
 
     def test_F03_a_scope_or_a_job_name_that_cannot_be_asked_about_keeps_the_grant(self):
-        """Errors on the ninth tree: a ValueError from subprocess for the NUL in the scope's name, and a TypeError from
-        the fake kernel32 for a job name that is a list (ctypes would refuse it too); for a number it answers 0, so the
-        ninth tree took such a job for ended."""
         with self.subTest(scope="a NUL in its name"):
             self.assertTrue(turnstile.job_alive({"pid": self.dead, "scope": "turnstile-cap-\x00"}))
         with mock.patch.object(turnstile, "SYSTEM", "windows"), \
@@ -3019,10 +2950,9 @@ class FourthReadRecords(unittest.TestCase):
 
 
 class FourthReadWindows(unittest.TestCase):
-    """n08 of the fourth read (the third read's F11 (3) again): on Windows a stop and the end of the wait take one lock,
-    so a kill under way when the wait finds the job object empty finishes before the wait closes its handle, and a stop
-    after that sends nothing. The lock is re-entrant: a stop from a signal handler, which runs in the main thread,
-    never waits for that thread."""
+    """On Windows a stop and the end of the wait take one lock, so a kill under way when the wait finds the job object
+    empty finishes before the wait closes its handle, and a stop after that sends nothing. The lock is re-entrant: a
+    stop from a signal handler, which runs in the main thread, never waits for that thread."""
     setUp = WindowsLayer.setUp
 
     def job(self):
@@ -3031,7 +2961,6 @@ class FourthReadWindows(unittest.TestCase):
         return {"job": self.w.open_job("Local\\j")}, {"job": "Local\\j", "id": "j", "owner": "t"}, mock.Mock(pid=4242)
 
     def test_n08_a_kill_under_way_when_the_wait_ends_finishes_before_the_handle_is_closed(self):
-        """Fails on the ninth tree, whose wait closes the handle while the kill still holds it."""
         held, record, child = self.job()
         inside, go, open_then = threading.Event(), threading.Event(), []
 
@@ -3047,7 +2976,7 @@ class FourthReadWindows(unittest.TestCase):
             self.assertTrue(inside.wait(10))
             wait = threading.Thread(target=turnstile.wait_for_job, args=(record, held), daemon=True)
             wait.start()
-            wait.join(0.5)  # the ninth tree closes the handle here, under the kill
+            wait.join(0.5)  # without the lock the handle would be closed here, under the kill
             go.set()
             kill.join(10)
             wait.join(10)
@@ -3057,7 +2986,6 @@ class FourthReadWindows(unittest.TestCase):
         self.assertLess(names.index("TerminateJobObject"), names.index("CloseHandle"))
 
     def test_n08_a_kill_that_starts_after_the_wait_s_last_count_still_finishes_first(self):
-        """Fails on the ninth tree, whose wait closes the handle while the kill still holds it."""
         held, record, child = self.job()
         counted, go_wait, inside, go_kill = (threading.Event() for _ in range(4))
         open_then = []
@@ -3081,7 +3009,7 @@ class FourthReadWindows(unittest.TestCase):
             kill.start()
             self.assertTrue(inside.wait(10))
             go_wait.set()
-            wait.join(0.5)  # the ninth tree closes the handle here, under the kill
+            wait.join(0.5)  # without the lock the handle would be closed here, under the kill
             go_kill.set()
             kill.join(10)
             wait.join(10)
@@ -3089,7 +3017,6 @@ class FourthReadWindows(unittest.TestCase):
         self.assertEqual(open_then, [True])
 
     def test_n08_a_stop_and_the_wait_never_open_two_handles_at_once(self):
-        """Fails on the ninth tree, where the wait opens a handle while the kill is opening one, and one stays open."""
         _held, record, child = self.job()
         held, opened, inside, go = {}, [], threading.Event(), threading.Event()
         open_job = self.k.OpenJobObjectW
@@ -3116,7 +3043,7 @@ class FourthReadWindows(unittest.TestCase):
         self.assertEqual([h for h, (kind, _what) in self.k.handles.items() if kind == "job"], [_held["job"]])
 
     def test_n08_a_stop_from_the_waiting_thread_does_not_wait_for_itself(self):
-        """Passes on the ninth tree, which had no lock to wait for; it guards the lock's re-entry."""
+        """It guards the lock's re-entry."""
         held, record, child = self.job()
         close = self.k.CloseHandle
 
@@ -3136,11 +3063,10 @@ class FourthReadWindows(unittest.TestCase):
 
 
 class FourthReadCoverage(unittest.TestCase):
-    """n10 of the fourth read: tests for changed lines it found with no mutant: the self-test's load average, the /proc
-    reader's process that ends while it is read, and the owner and project of the running job in status."""
+    """The self-test's load average, the /proc reader's process that ends while it is read, and the owner and project of
+    the running job in status."""
 
     def test_n10_the_self_test_reads_the_one_minute_load_average(self):
-        """Errors on the ninth tree, which read it inside the self-test, with no function to test (AttributeError)."""
         with mock.patch.object(turnstile.os, "getloadavg", create=True, return_value=(1.234, 5.0, 6.0)):
             self.assertEqual(turnstile.load_average(), 1.23)
         for error in (OSError("synthetic: no load average"), AttributeError("synthetic: none on Windows")):
@@ -3150,7 +3076,6 @@ class FourthReadCoverage(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the /proc readers")
     def test_n10_a_process_that_ends_while_it_is_read_is_left_out(self):
-        """Passes on the ninth tree: it closes a gap in the tests, where this branch had no mutant."""
         me, session, real_read, real_getsid = os.getpid(), os.getsid(0), pathlib.Path.read_text, os.getsid
 
         def read(path, *args, **kwargs):
@@ -3168,7 +3093,6 @@ class FourthReadCoverage(unittest.TestCase):
             self.assertNotIn(me, turnstile.ProcReader().members(session, {me}))
 
     def test_n10_status_names_the_owner_and_the_project_of_the_running_job(self):
-        """Passes on the ninth tree: it closes a gap in the tests."""
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
         holder = {"pid": os.getpid(), "owner": "alice", "class": "research", "project": "atlas", "started_at": "then",
@@ -3203,9 +3127,9 @@ class CtypesKernel32(FakeKernel32):
 
 
 class FifthReadRecords(unittest.TestCase):
-    """F01 of the fifth read: a record's Windows job name with a NUL in it cannot be asked about, so the job keeps its
-    grant, as one whose name is not text does. ctypes would pass such a name to Windows cut at the NUL, raising
-    nothing, so the job named by the part before the NUL would be counted instead: none, or another job's processes."""
+    """A record's Windows job name with a NUL in it cannot be asked about, so the job keeps its grant, as one whose name
+    is not text does. ctypes would pass such a name to Windows cut at the NUL, raising nothing, so the job named by the
+    part before the NUL would be counted instead: none, or another job's processes."""
     dead = FourthReadRecords.dead
 
     def setUp(self):
@@ -3216,7 +3140,7 @@ class FifthReadRecords(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def test_F01_the_fake_passes_a_name_as_ctypes_does(self):
-        """Passes on the tenth tree: it checks the fake that the tests below rely on."""
+        """It checks the fake that the tests below rely on."""
         self.k.jobs["Local\\turnstile-1"] = {"set": {}, "assigned": 0}
         self.k.active = lambda: 2
         self.assertEqual(turnstile.win32().job_count("Local\\turnstile-1\x00x"), 2)
@@ -3224,8 +3148,6 @@ class FifthReadRecords(unittest.TestCase):
         self.assertEqual(self.k.given, ["Local\\turnstile-1", ""])
 
     def test_F01_a_job_name_with_a_nul_keeps_the_grant_when_no_job_has_the_shorter_name(self):
-        """Fails on the tenth tree, which passed the name on: no job has the shorter name, so the count was 0 and the
-        job was taken for ended."""
         for name in ("Local\\turnstile-1\x00x", "Local\\turnstile-1\x00", "\x00"):
             with self.subTest(job=name):
                 self.assertIsNone(turnstile.job_count(name))
@@ -3233,13 +3155,11 @@ class FifthReadRecords(unittest.TestCase):
         self.assertEqual(self.k.given, [])  # never passed on
 
     def test_F01_a_job_name_with_a_nul_is_not_counted_as_the_job_of_the_shorter_name(self):
-        """Fails on the tenth tree, which counted the processes of the job named by the part before the NUL."""
         self.k.jobs["Local\\turnstile-1"] = {"set": {}, "assigned": 0}
         self.assertIsNone(turnstile.job_count("Local\\turnstile-1\x00x"))
         self.assertEqual(self.k.given, [])
 
     def test_F01_a_whole_name_is_still_counted(self):
-        """Passes on the tenth tree: a guard."""
         self.k.jobs["Local\\turnstile-2"] = {"set": {}, "assigned": 0}
         self.k.active = lambda: 3
         self.assertEqual(turnstile.job_count("Local\\turnstile-2"), 3)
@@ -3249,11 +3169,9 @@ class FifthReadRecords(unittest.TestCase):
 
 
 class FifthReadCommands(unittest.TestCase):
-    """F02 of the fifth read, and two more of its kind: run, cap and worker refuse, with 2 and before anything is
-    queued, a --max that is not a number of minutes above 0 and at most the longest wait the overrun timer can make
-    (threading.TIMEOUT_MAX, in seconds), and run refuses a --mem that a ticket cannot hold (a whole number, 0 or more,
-    within a float's range). NaN and infinity passed the tenth tree's check; so did a finite maximum too large, which
-    failed the same way later."""
+    """run, cap and worker refuse, with 2 and before anything is queued, a --max that is not a number of minutes above 0
+    and at most the longest wait the overrun timer can make (threading.TIMEOUT_MAX, in seconds), and run refuses a --mem
+    that a ticket cannot hold (a whole number, 0 or more, within a float's range)."""
     COMMANDS = (["run", "--class", "other", "--mem", "1"], ["cap"], ["worker", "--kind", "normal"],
                 ["worker", "--kind", "short"])
 
@@ -3269,7 +3187,6 @@ class FifthReadCommands(unittest.TestCase):
         return code, err.getvalue(), ran
 
     def test_F02_a_max_that_is_not_a_number_of_minutes_above_0_is_refused(self):
-        """Fails on the tenth tree for nan, inf and 1e10, which pass its check (a.max <= 0); for 0 and -1 a guard."""
         for command in self.COMMANDS:
             for value in ("nan", "inf", "1e10", "0", "-1"):
                 with self.subTest(command=" ".join(command[:3]), max=value):
@@ -3278,9 +3195,7 @@ class FifthReadCommands(unittest.TestCase):
                     self.assertIn("--max must be", err)
 
     def test_F02_the_longest_max_is_the_longest_wait_the_overrun_timer_can_make(self):
-        """Fails on the tenth tree, which took any number above 0, so a run declared for longer started with an
-        overrun timer whose thread failed. 4294967 s is Windows' threading.TIMEOUT_MAX in CPython's source (about 49.7
-        days); not tried on Windows."""
+        """4294967 s is Windows' threading.TIMEOUT_MAX in CPython's source (about 49.7 days); not tried on Windows."""
         for timeout_max in (threading.TIMEOUT_MAX, 4294967.0):
             top = timeout_max / 60
             with mock.patch.object(turnstile.threading, "TIMEOUT_MAX", timeout_max):
@@ -3292,8 +3207,8 @@ class FifthReadCommands(unittest.TestCase):
                         self.assertIn(f"at most {int(top)}", err)
 
     def test_F02_a_mem_that_a_ticket_cannot_hold_is_refused(self):
-        """Fails on the tenth tree for 10**309, which it queued in a ticket that tickets() passes over, so status and
-        the waiting jobs did not see the job; for 0, 1 and -1 a guard."""
+        """tickets() passes over a ticket with a number too large for a float, so status and the waiting jobs would not
+        see that job."""
         for mem, ok in (("0", True), ("1", True), ("1" + "0" * 309, False), ("-1", False)):
             with self.subTest(mem="10**309" if len(mem) > 300 else mem):
                 code, err, ran = self.main("run", "--class", "other", "--mem", mem, "--max", "1")
@@ -3303,10 +3218,9 @@ class FifthReadCommands(unittest.TestCase):
 
 
 class FifthReadCoverage(unittest.TestCase):
-    """n09 of the fifth read: a test for lines it found that no mutant changed, status's line for each slot in use."""
+    """The line status prints for each slot in use."""
 
     def test_n09_status_names_each_slot_s_id_owner_and_start(self):
-        """Passes on the tenth tree: it closes a gap in the tests."""
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
         case = FourthReadRecords()
@@ -3319,13 +3233,11 @@ class FifthReadCoverage(unittest.TestCase):
 
 
 class SixthReadRecords(unittest.TestCase):
-    """n05-3 of the sixth read, and more of its kind: a record's memory-group name (scope) or Windows job name that is
-    empty or false ('', 0, False), which Turnstile never writes, is a damaged record's name, one that cannot be asked
-    about, so the job keeps its grant; so is a scope that is not text (a number, true, a list), which the eleventh tree
-    passed to systemctl as text ("5.scope", "True.scope"): for a number or true, the name of a unit that does not
+    """A record's memory-group name (scope) or Windows job name that is empty or false ('', 0, False), which Turnstile
+    never writes, is a damaged record's name, one that cannot be asked about, so the job keeps its grant. So is a scope
+    that is not text (a number, true, a list): made text ("5.scope", "True.scope") it would name a unit that does not
     exist, which systemd calls inactive. Only None means no memory group, or no job object. systemd's answer is faked
-    here (inactive, as for a unit that does not exist, unless a test gives another), since the sandbox has no user
-    manager."""
+    here: inactive, as for a unit that does not exist, unless a test gives another."""
     dead = FourthReadRecords.dead
     EMPTY = ("", 0, False)
     NOT_TEXT = (5, True, ["turnstile-cap-1"], {"unit": "turnstile-cap-1"})
@@ -3360,7 +3272,6 @@ class SixthReadRecords(unittest.TestCase):
         return case
 
     def test_n05_an_empty_or_false_scope_keeps_the_grant(self):
-        """Fails on the eleventh tree, which took an empty or false name for no memory group, so the job for ended."""
         for scope in self.EMPTY:
             with self.subTest(scope=scope), self.systemd() as asked:
                 self.assertEqual(turnstile.scope_state(scope), "unknown")
@@ -3368,10 +3279,7 @@ class SixthReadRecords(unittest.TestCase):
                 self.assertEqual(asked, [])  # never passed on
 
     def test_n05_a_scope_that_is_not_text_is_not_asked_about(self):
-        """Fails on the eleventh tree, which asked systemctl about such a name made text. For 5 and True that names a
-        unit that does not exist ("5.scope"), which systemd calls inactive, so the job was taken for ended; systemd
-        refuses the name a list or a dict makes, so that grant was kept. The fake answers inactive for each; nothing is
-        asked now."""
+        """The fake would answer inactive for each; nothing is asked."""
         for scope in self.NOT_TEXT:
             with self.subTest(scope=scope), self.systemd() as asked:
                 self.assertEqual(turnstile.scope_state(scope), "unknown")
@@ -3379,8 +3287,6 @@ class SixthReadRecords(unittest.TestCase):
                 self.assertEqual(asked, [])
 
     def test_n05_an_empty_or_false_job_name_keeps_the_grant(self):
-        """Fails on the eleventh tree, which took an empty or false job name for no job object, so the job for
-        ended, and passed an empty name to OpenJobObjectW, whose answer (here: no such job, 0) took it for ended too."""
         k = self.windows()
         for name in self.EMPTY:
             with self.subTest(job=name):
@@ -3389,7 +3295,6 @@ class SixthReadRecords(unittest.TestCase):
         self.assertEqual(k.given, [])  # never passed on
 
     def test_n05_status_keeps_such_a_record_s_gpu_job_slot_and_capped_job(self):
-        """Fails on the eleventh tree, whose status showed no GPU job, the slot free and no capped job."""
         for scope in ("", 0, False, 5):
             with self.subTest(scope=scope), self.systemd():
                 case = self.state()
@@ -3402,7 +3307,6 @@ class SixthReadRecords(unittest.TestCase):
                 self.assertIn("Capped jobs without GPU: 1\n  x since then", out)
 
     def test_n05_take_slot_keeps_a_slot_whose_record_has_such_a_name(self):
-        """Fails on the eleventh tree, which gave such a slot to the next worker."""
         for scope in ("", 0, False, 5):
             with self.subTest(scope=scope), self.systemd():
                 case = self.state()
@@ -3411,7 +3315,6 @@ class SixthReadRecords(unittest.TestCase):
                     self.assertIsNone(turnstile.take_slot("normal-0"))
 
     def test_n05_the_hold_names_such_a_job_as_still_running(self):
-        """Fails on the eleventh tree, whose hold said that nothing was running."""
         for scope in ("", 0, False, 5):
             with self.subTest(scope=scope), self.systemd():
                 case = self.state()
@@ -3421,8 +3324,7 @@ class SixthReadRecords(unittest.TestCase):
                 self.assertIn("Still running: x, expected to finish by soon.", out.getvalue())
 
     def test_n05_none_still_means_no_memory_group_and_no_job_object(self):
-        """A guard: the eleventh tree took None for no memory group and no job object too, so a job whose processes
-        have ended is taken for ended, and nothing is asked."""
+        """So a job whose processes have ended is taken for ended, and nothing is asked."""
         with self.systemd() as asked:
             self.assertFalse(turnstile.job_alive({"pid": self.dead, "scope": None}))
             self.assertFalse(turnstile.job_alive({"pid": self.dead}))
@@ -3438,8 +3340,8 @@ class SixthReadRecords(unittest.TestCase):
             lock.close()
 
     def test_n05_a_valid_scope_is_still_asked_about(self):
-        """A guard: the eleventh tree asked systemd about a scope Turnstile could have written too, and took the job
-        for ended once systemd called it inactive, and for running while it is active."""
+        """Its job counts as ended once systemd calls the scope inactive or failed, and as running while it is
+        active."""
         for answer, alive in (("inactive", False), ("failed", False), ("active", True)):
             with self.subTest(answer=answer), self.systemd(answer) as asked:
                 self.assertEqual(turnstile.job_alive({"pid": self.dead, "scope": "turnstile-cap-1"}), alive)
@@ -3447,12 +3349,11 @@ class SixthReadRecords(unittest.TestCase):
 
 
 class SixthReadCommands(unittest.TestCase):
-    """n03-1 of the sixth read: the refusal of a --max beyond the top states the top as main compares it, so a --max
-    of the number it states is taken."""
+    """The refusal of a --max beyond the top states the top as main compares it, so a --max of the number it states is
+    taken."""
 
     def test_n03_the_refusal_states_the_bound_as_main_compares_it(self):
-        """Fails on the eleventh tree, whose message gave the bound cut to whole minutes (153722867 on Linux, up to a
-        minute below it). 4294967 s is Windows' threading.TIMEOUT_MAX in CPython's source; not tried on Windows."""
+        """4294967 s is Windows' threading.TIMEOUT_MAX in CPython's source; not tried on Windows."""
         case = FifthReadCommands()
         for timeout_max in (threading.TIMEOUT_MAX, 4294967.0):
             top = timeout_max / 60
@@ -3466,16 +3367,14 @@ class SixthReadCommands(unittest.TestCase):
 
 
 class SixthReadWording(unittest.TestCase):
-    """n05-1 and n05-2 of the sixth read: the README says what main refuses for --mem, and how status shows a record
-    with a damaged name. Whitespace is normalised, so the wrapping of the lines does not count."""
+    """The README says what main refuses for --mem, and how status shows a record with a damaged name. Whitespace is
+    normalised, so the wrapping of the lines does not count."""
     readme = " ".join((HERE.parent / "README.md").read_text(encoding="utf-8").split())
 
     def test_n05_the_readme_says_mem_is_within_a_float_s_range(self):
-        """Fails on the eleventh tree, whose README left that bound out."""
         self.assertIn("`--mem` is a whole number of MiB, 0 or more, within a float's range.", self.readme)
 
     def test_n05_the_readme_says_how_status_shows_a_record_with_a_damaged_name(self):
-        """Fails on the eleventh tree, whose README said only that status showed such a grant as running."""
         self.assertIn("(a damaged name: an empty one, one that is not text, or one with a NUL in it): until someone "
                       "removes the record, `status` shows such a GPU job as running and such a slot as in use.",
                       self.readme)
@@ -3551,8 +3450,8 @@ class RefusedAtOnce(unittest.TestCase):
         return subprocess.run([sys.executable, str(TOOL), *args, *job], env=self.env, capture_output=True, text=True, timeout=120)
 
     def no_real_self_test(self, args):
-        """The environment, for selftest without a PATH: a version that does not refuse it here finds no systemd-run, and so
-        does not fill a job's memory for real."""
+        """The environment, for selftest without a PATH: should it not be refused, it finds no systemd-run, and so does
+        not fill a job's memory for real."""
         return {**self.env, "PATH": str(self.tmp)} if args[0] == "selftest" else self.env
 
     def refused(self, args, file):
@@ -3632,8 +3531,8 @@ class RefusedAtOnce(unittest.TestCase):
                     self.assertTrue(r.stderr.startswith(f"turnstile: refused: {place}: "), r.stderr)
 
     def test_a_state_folder_that_depends_on_the_working_folder_is_refused(self):
-        """Fails on the version of 22 December 2026: each working folder had a queue of its own, so two GPU jobs ran at
-        once, and a hold set in one folder was not seen in another."""
+        """Each working folder would have a queue of its own: two GPU jobs would run at once, and a hold set in one
+        folder would not be seen in another."""
         for state in ("queue", os.path.join(".", "queue"), os.path.join("~no-such-user-here", "queue"), os.path.join("~root", "queue"), " "):
             self.env["TURNSTILE_STATE"] = state
             for args in (*self.COMMANDS, ["hold"], ["release"], ["selftest"]):
@@ -3674,7 +3573,6 @@ class RefusedAtOnce(unittest.TestCase):
                         self.assertTrue(one.startswith(start), one)
 
     def test_a_hold_set_in_one_folder_is_seen_from_another(self):
-        """Fails on the version of 22 December 2026, for ~ and for an empty value."""
         for number, state in enumerate((os.path.join("~", "queue"), "")):
             home, one, two = (self.tmp / f"{name}{number}" for name in ("home", "one", "two"))
             for folder in (home, one, two):
@@ -3692,8 +3590,7 @@ class RefusedAtOnce(unittest.TestCase):
                 self.assertEqual([*one.iterdir(), *two.iterdir()], [])
 
     def test_memory_groups_takes_true_or_false_and_nothing_else(self):
-        """Fails on the version of 22 December 2026: "false" in quotes counted as true, so whoever followed the refusal's
-        advice got the same refusal again."""
+        """In quotes "false" would count as true."""
         for value in ("false", "true", 0, 1, None):
             self.cfg.write_text(json.dumps({**self.SETTINGS, "memory_groups": value}))
             for args in (*self.COMMANDS, ["selftest"]):
@@ -3705,7 +3602,6 @@ class RefusedAtOnce(unittest.TestCase):
                     self.assertIn("memory_groups must be true or false, without quotes; it is " + json.dumps(value), r.stderr)
 
     def test_status_names_what_has_no_effect(self):
-        """Fails on the version of 22 December 2026, whose status said nothing of either."""
         self.cfg.write_text(json.dumps({**self.SETTINGS, "purpose": "mine", "ram_reserve_gb": 3}))
         out = self.tool("status").stdout
         self.assertIn("Settings that Turnstile does not know, so without effect: ram_reserve_gb\n", out)
@@ -3756,7 +3652,6 @@ class WaitForTheStep(unittest.TestCase):
 
 class HelpText(unittest.TestCase):
     def test_the_commands_come_first_and_the_windows_path_is_whole(self):
-        """Fails on the version of 22 December 2026: the commands stood after sixty lines, and the path held a tab."""
         r = subprocess.run([sys.executable, str(TOOL), "--help"], env={**os.environ, "COLUMNS": "120"}, capture_output=True,
                            text=True, timeout=60)
         self.assertTrue(any("turnstile.py status" in line for line in r.stdout.splitlines()[:10]), r.stdout[:900])
@@ -3848,13 +3743,10 @@ print(f"refused: {all(refused)}, step: {code}, job ended: {ended[0]}")
 
 
 class WindowsAtTheCap(unittest.TestCase):
-    """The internal step is a process of the job, so a job at its memory cap can leave it no memory. On GitHub's
-    Windows runner of 25 December 2026 writing the result then raised MemoryError: the step ended with 1, and its call
-    that ends the job never came. Against the fake kernel32, memory is refused where Python asks for a buffer (open) or
-    where a test says; one test, on Linux, has the system itself refuse it. And should the step die all the same,
-    Turnstile ends the job. All fail on that day's first version, but for the four whose docstrings say so; the test of
-    the peak and that of what lies in the result's place error there, as that version has neither at_cap nor
-    ended_in_order. WindowsNative tries both for real."""
+    """The internal step is a process of the job, so a job at its memory cap can leave it no memory, and it must end the
+    job all the same. Against the fake kernel32, memory is refused where Python asks for a buffer (open) or where a test
+    says; one test, on Linux, has the system itself refuse it. And should the step die, Turnstile ends the job.
+    WindowsNative tries both for real."""
     setUp, step = WindowsLayer.setUp, WindowsLayer.step
     LIMIT = turnstile.JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
     CAPPED = {"token": "t1", "exit": 137, "memory_cap_reached": True, "peak_bytes": None}
@@ -3917,7 +3809,6 @@ class WindowsAtTheCap(unittest.TestCase):
                 self.assertEqual(self.capped(), self.CAPPED)
 
     def test_a_rename_that_fails_for_good_is_not_tried_again(self):
-        """Passes on that version too: it guards what the retry must not do."""
         left = self.refuse(turnstile.os, "replace", self.ALWAYS, OSError(errno.ENOSPC, "synthetic"))
         self.assertIsNone(self.capped(there=False))
         self.assertEqual(left, [self.ALWAYS - 1])
@@ -4009,7 +3900,6 @@ class WindowsAtTheCap(unittest.TestCase):
         self.assertEqual(said.count("Turnstile ended the job"), 1)
 
     def test_a_count_that_cannot_be_read_ends_no_job(self):
-        """Passes on that version too: it guards what the net must not do."""
         held, said, _took = self.left_behind(readable=False)
         self.assertFalse(held.get("cut"))
         self.assertNotIn("TerminateJobObject", self.k.names())
@@ -4025,8 +3915,7 @@ class WindowsAtTheCap(unittest.TestCase):
 
     def test_one_pause_of_the_machine_ends_no_job(self):
         """The job object still counts a process at the first five readings after the step's end, and none at the next.
-        The machine stands still for five seconds before the first reading, or within one of them. That version ends no
-        job either; it fails here since it says at once that it waits for other processes."""
+        The machine stands still for five seconds before the first reading, or within one of them."""
         for when in range(6):
             with self.subTest(when=when), self.clock() as now:
                 self.setUp()
@@ -4051,8 +3940,7 @@ class WindowsAtTheCap(unittest.TestCase):
 
     def test_the_result_of_a_job_that_ended_by_itself_stays(self):
         """The job object goes on counting for three seconds after the step's end. The step's own result says that no
-        other process was left, so Turnstile ends nothing and says no such thing. Passes on that version too: it guards
-        what the net must not do."""
+        other process was left, so Turnstile ends nothing and says no such thing."""
         ended = {"exit": 0, "memory_cap_reached": False, "peak_bytes": None}
         for own, code in ((ended, 0), ({**ended, "exit": 7}, 7), ({"refused": "synthetic"}, 2)):
             with self.subTest(own=own), self.clock() as now:
@@ -4086,7 +3974,6 @@ class WindowsAtTheCap(unittest.TestCase):
                 self.assertFalse(turnstile.ended_in_order({"result": (self.tmp / "result.json", "t1")}))
 
     def test_a_result_that_cannot_be_written_at_all_changes_no_status(self):
-        """Passes on that version too: it guards what that version already did."""
         nowhere = {"result": str(self.tmp / "no folder" / "result.json")}
         self.assertIsNone(self.capped(nowhere, there=False))
         self.setUp()
@@ -4210,15 +4097,13 @@ class FlatpakElsewhere(unittest.TestCase):
 
 
 class PlatformRunGuards(unittest.TestCase):
-    """The run of these tests on GitHub's Windows runners on 18 November 2026, their first there since 13 November: a
-    class that borrows another's test parts (its setUp, tool or step) must carry that class's skips too, or skip its
-    tests another way, or they run where the parts do not apply. Fails on the thirteenth tree, where FirstReadRecovery
-    borrowed SessionLayer's parts without its skip on Windows, so its two tests failed there on signal.SIGKILL and on a
-    step the none layer refuses. It reads this file alone: a plain assignment in a class's body that takes an attribute
-    of another class by that class's name, and the skipIf and skipUnless decorators of both classes written as a call of
-    an attribute with the condition first, each compared by its name and its condition as Python reads it. Parts taken
-    in other ways, inside a method among them, and skips written or placed in other ways it does not read, and it fails
-    if its search no longer finds FirstReadRecovery; REVIEW_HISTORY.md lists them."""
+    """A class that borrows another's test parts (its setUp, tool or step) must carry that class's skips too, or skip
+    its tests another way, or they run where the parts do not apply, as the macOS layer's do not on Windows. It reads
+    this file alone: a plain assignment in a class's body that takes an attribute of another class by that class's name,
+    and the skipIf and skipUnless decorators of both classes written as a call of an attribute with the condition first,
+    each compared by its name and its condition as Python reads it. It does not read parts taken in other ways, inside a
+    method among them, or skips written or placed in other ways, and it fails if its search no longer finds
+    FirstReadRecovery."""
 
     def test_a_class_that_borrows_another_s_parts_carries_its_skips(self):
         tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
@@ -4239,7 +4124,7 @@ class PlatformRunGuards(unittest.TestCase):
                 missing = sorted(skips(classes[source]) - skips(node))
                 if missing:
                     lacking.append(f"{name} borrows from {source} without {missing}")
-        self.assertIn("FirstReadRecovery", borrowers)  # the search finds the class that failed on Windows
+        self.assertIn("FirstReadRecovery", borrowers)  # the search finds a class that borrows
         self.assertEqual(lacking, [])
 
 

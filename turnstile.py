@@ -1901,8 +1901,8 @@ def job_count(name: str) -> int | None:
 
 
 def signal_session(session: int, signum: int, members=None) -> int:
-    """Every process of the job's session (macOS), or the members given: continued first, since option A may have
-    stopped it and a stopped process would not act on the signal, then sent signum. When the session's membership
+    """Every process of the job's session (macOS), or the members given: continued first, since the processor limit may
+    have stopped it and a stopped process would not act on the signal, then sent signum. When the session's membership
     cannot be read whole, the processes that could be read as its members are signalled. Returns how many processes a
     signal reached."""
     if members is None:
@@ -2265,7 +2265,7 @@ def run_supervised(cmd: list[str], max_minutes: float, record: dict, keep: tuple
 
 
 class Duty:
-    """Option A, macOS's processor limit: the job's processes may use `cores` threads' worth of processor time on
+    """The processor limit on macOS: the job's processes may use `cores` threads' worth of processor time on
     average. Once they are ahead of that they are stopped (SIGSTOP) until they are back under it, then continued
     (SIGCONT); an idle spell banks at most BURST_SECONDS of the limit's time as credit. Each process's own time is
     counted, and so is the time of the children it has waited for, which the system adds to the parent's children's
@@ -2321,8 +2321,8 @@ def session_step(spec: dict, command: list[str]) -> int:
     starts the job in that session and stays until every process of the session has ended. Every TICK it samples the
     processes: past the memory cap (their physical footprint summed) every one of them is killed, and killed again at
     every sample until the session is empty, so a process started after the first kill does not survive either, and the
-    job ends with 137; with the processor limit on (half the machine's threads, or spec["cores"]), option A stops and
-    continues them (Duty), and a job whose limit cannot be set, the thread count unreadable, does not start (2). A process whose use cannot be read counts at its last reading; once the use of a live one,
+    job ends with 137; with the processor limit on (half the machine's threads, or spec["cores"]), Duty says when to
+    stop and continue them, and a job whose limit cannot be set, the thread count unreadable, does not start (2). A process whose use cannot be read counts at its last reading; once the use of a live one,
     or the session's membership, has been unreadable for UNREAD_SECONDS the caps cannot be kept, so the job is stopped
     the same way, with 137. A session whose membership cannot be read is never taken for an empty one. A polite stop is
     Turnstile's to send to every process of the session (signal_session); when this step receives one it stops

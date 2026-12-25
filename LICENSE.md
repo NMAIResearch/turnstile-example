@@ -2,7 +2,7 @@
 
 Turnstile (worked example), shared by NMAI Research.
 
-- **Documents** (`README.md`, `OPEN_FINDINGS.md`, `REVIEW_HISTORY.md`, the picture `widget/example.png` and this file's text above the MIT licence):
+- **Documents** (`README.md`, `CHANGELOG.md`, the picture `widget/example.png` and this file's text above the MIT licence):
   Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. You may share and adapt them for any purpose, with credit to
   NMAI Research and a link to the licence.
 - **Code** (`turnstile.py`, `turnstile.json`, `registry.json`, `widget/turnstile-widget.py` and `tests/`): the MIT
