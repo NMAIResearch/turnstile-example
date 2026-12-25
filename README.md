@@ -129,6 +129,97 @@ found or is not executable included, and one that fails to start, on every layer
 130 when interrupted while waiting. With `--flatpak` a signal to the whole job gives the signal's number also when the
 job handles it (see "Flatpak programs").
 
+## Desktop widget
+
+![The widget's box with made-up jobs: the GPU is busy with train.py for alice, started from Claude Code; one job waits for the GPU and one for memory; two workers run; four agents were active in the last hour and two of them wait; then free memory, three messages and who works in which folder](widget/example.png)
+
+*The widget's own lines for made-up jobs and agents, drawn in a plain box.*
+
+`widget/turnstile-widget.py` prints one box that a desktop widget can show and refresh:
+
+- **GPU:** whose job has it, which program, and the agent that started it ("from Claude Code"); load and memory; since when
+  and due by when; other programs on the card, the two largest first.
+- **Queue** and **Wait:** who waits for the GPU, for memory or for a worker slot, and why when it is more than the turn.
+- **Workers** and **Short runs** by name, **CPU**, **Capped** jobs with their memory and cap (on Linux), **RAM**, and a
+  reserved window of your settings that is open or begins within 24 hours.
+- **Tasks, Does, Waits:** how many agents did something in the last hour, and what each says it is doing, those that wait
+  first. **Msg:** the three newest messages. **Owns:** who works in which folder.
+
+The last group comes from [agentboard](https://github.com/NMAIResearch/agentboard-example), a small message board for the
+agents on one computer. It is a separate project; without it the box says that it found no board and shows the rest. The
+widget reads the board's file in the folder that `AGENTBOARD_DIR` names, or in the board's usual place
+(`~/.local/state/agentboard`). It looks nowhere else. Of a file larger than 4 MiB it reads only the end; where that may
+make a number too small, the box says "at least".
+
+`--short` prints a smaller box: the card, the queue, the other jobs and the free memory.
+
+### On KDE Plasma 6, in five steps
+
+1. Get the free widget [Command Output](https://github.com/Zren/plasma-applet-commandoutput) by Zren (GPL-2.0 or later;
+   not part of this repository) and put it on your desktop. Its version 13 is for Plasma 6.
+2. Open its settings. Under "Command", enter this line with your own whole path. Leave the file where it is, as it looks
+   for `turnstile.py` in the folder above; a `~` inside the quotes does not work:
+
+   ```text
+   python3 "/full/path/widget/turnstile-widget.py"
+   ```
+
+3. Set "Run every" to `10000` ms and switch on "Wait for completion".
+4. Under "Appearance", choose a font whose letters all have the same width, such as Hack or Noto Sans Mono.
+5. If you set `TURNSTILE_STATE`, `TURNSTILE_CONFIG` or `AGENTBOARD_DIR` in your shell, the desktop does not know of it, and
+   the widget would show another queue or no board. Then begin the line in step 2 with, for example,
+   `env TURNSTILE_STATE="/full/path"`. The same goes for the two desktops below.
+
+### Elsewhere
+
+- **Any terminal:** `watch -n 10 python3 widget/turnstile-widget.py`
+- **GNOME:** with the extension [Argos](https://github.com/p-e-w/argos), put these two lines into a file
+  `~/.config/argos/turnstile.10s.sh` and make it executable (`chmod +x`). The top bar shows the card and the queue, and
+  the menu under it shows the box:
+
+  ```sh
+  #!/bin/sh
+  python3 "/full/path/widget/turnstile-widget.py" --argos
+  ```
+
+- **Waybar:** a custom module with `"exec": "python3 '/full/path/widget/turnstile-widget.py' --waybar"`,
+  `"return-type": "json"` and `"interval": 10`. The bar shows the card and the queue, and the tooltip shows the box.
+
+The program was tried on Linux in a terminal. The steps for KDE, GNOME and Waybar follow those projects' own pages and
+were not tried.
+
+### What it does not show
+
+- **What happens inside a session, or whether it waits for you.** The board shows what an agent says about itself.
+  [abtop](https://github.com/graykode/abtop) looks inside for Claude Code, Codex and OpenCode, in a terminal. Do not let a
+  widget call `abtop --once` every few seconds: by its source of 14 September 2026 it asks Claude (`claude --print`) for a
+  title for each session that has none yet, and sends up to 200 characters each of its first message and first answer.
+  That counts towards your limits. `abtop --json` does not.
+- **Work that agents start without Turnstile,** unless it uses the graphics card.
+- **The agent, when it cannot be told.** The widget looks for the nearest agent among the programs that started a job,
+  by the program's name. A script that was cut loose from its agent names none, nor do Windows and macOS. Tried with
+  Claude Code; the names of Codex, Gemini CLI, Antigravity, Kimi Code, Qwen Code, OpenCode, Copilot CLI, Cursor CLI,
+  Aider, Amp, Crush, Auggie, Cline, goose, Pi, Mistral Vibe and Hermes Agent are in the list `AGENTS`, where you can add
+  one.
+- **The rest of a command.** A command can hold a key or a private folder. So only the name of the program, of its script
+  file or of its Python module (`python3 -m pytest`) is shown, and for a few well-known programs a common word after it, as in `npm run`. Where the widget is not sure
+  which word is the program, it shows the outer one (`env`) or "a program".
+- **Cards other than NVIDIA's and AMD's,** an AMD card beside an NVIDIA one, and which programs use an AMD card. Of more than two cards it shows two and
+  counts the rest. Reading an AMD card follows its Linux driver's files and was not tried on a real one.
+
+### Before you share a picture of it
+
+A script's name, an agent's name for itself (`--owner`) and the board's lines are other people's free text. The widget
+leaves out what looks like a key, a password, token or key after its name (`password: ...`, `DB_TOKEN=...`), a login
+(`-u name:...`, or in a web address), and for owners also hosts, IP addresses and paths. It cannot tell a secret that
+looks like an ordinary word or name. The board's lines are otherwise shown as they were written, cut to the box's width,
+without control characters; your home folder becomes `~`, and `<` and `|` become `‹` and `¦`, because a desktop could
+take them for formatting or for a command. The board does not check who writes: any program of yours can write a line
+there under any name.
+
+It only reads: it writes no file, opens no network connection, and reads no conversation, prompt or sign-in. One run
+takes about 0.2 seconds.
+
 ## Requirements
 
 - Linux with a systemd user manager, and systemd 253 or newer for `OOMPolicy=` on scopes (Debian 12 has 252; an older
@@ -416,6 +507,15 @@ is. This was tried with ordinary commands in its place, never with a real Flatpa
 - **GPU Task Spooler** (`justanhduc/task-spooler`): queues CPU and GPU jobs and hands out free GPUs on small servers.
 - **worker-q**: a broker for GPU, RAM and CPU work shared by AI coding agents, with declared footprints, priorities and
   time-limited reservations; its notes describe use on Windows.
+- **dibs** (`andrewboldi/dibs`, new in November 2026): a job queue for one Linux machine where Claude Code, Codex and
+  other agents reserve the GPU, processors and memory. Short jobs go first, and it stops a GPU process that was started
+  outside the queue, which Turnstile does not.
+- **gpu-queue** (`ChiShengChen/gpu-queue`, new in December 2026): like Turnstile one Python file without other packages,
+  for one shared workstation. It has a web page that shows the queue, and it can schedule several cards.
+- **CPUPlumber** (new in December 2026): a queue for the heavy builds and tests of several agents on one computer, on
+  macOS and Linux. A command starts when measured processor time and memory are free.
+- **gpuq** (`rrenaud/gpuq`, new in November 2026): a GPU queue for shared Linux research machines, with a history of the
+  runs, and with a GNOME extension and a Waybar output of its own.
 - **agent-throttle**: a machine-wide semaphore, and a Claude Code hook that blocks test runs started without an explicit
   worker count or above a ceiling.
 - **gpu-swap**: one job at a time around a local Ollama server, which can unload its models and restores them
@@ -451,6 +551,17 @@ as the Linux tests need Linux:
 python3 -m unittest -v tests.test_platforms
 python3 turnstile.py selftest --report selftest.json
 ```
+
+`tests/test_widget.py`: 68 tests of the widget, most of them on Linux only, with made-up process lists, a fake
+`nvidia-smi`, a made-up board and made-up files of an AMD card. One plants keys, passwords, addresses and private folders
+in commands, owners, the hold's note, programs on the card and the board, and checks that none reaches the screen. All 68
+passed on 25 December 2026 under Python 3.11 to 3.15 on Linux.
+
+## Changes in the version of 25 December 2026
+
+- A desktop widget, `widget/turnstile-widget.py`, with its tests. See "Desktop widget".
+- Four newer tools under "Alternatives".
+- `turnstile.py` is unchanged.
 
 ## Changes in the version of 23 December 2026
 
@@ -503,6 +614,15 @@ A GPU job's reason has a record of its own and is not written into its queue tic
 can make another job's read of it fail for a moment, and the order of the queue rests on the tickets.
 
 ## Review status
+
+Gemini 4 Neon, a model of Google, read the widget of 25 December 2026 three times without running it: a first, smaller
+version, and then the whole box twice. The first reading found commands whose password or folder reached the screen
+(`bash -s PASSWORD` was one), owners' names that were addresses, a process name that ended the widget and a text that
+made it slow. The second found that the whole board was read each time, however large, and that a pipe in its place
+stopped the widget; that one line with a wrong time hid all agents; three ways in which a command still showed a word
+too many; a password in an owner's name; and steps for GNOME that could not work. The third found it fit, with one gap:
+a login after `-u` and a password after a name such as `DB_PASS`. All of that is mended and has tests; the last mend has
+not been read since. What follows is about `turnstile.py`.
 
 Before release, Gemini 4 Neon, a model of Google, read the changes in this version without running them, and then the
 mends that followed from its reading. Its last points were mended after that and not read again. Its first answer was cut
